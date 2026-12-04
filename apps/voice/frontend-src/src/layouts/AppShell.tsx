@@ -210,7 +210,7 @@ export function AppShell() {
         <div className="app-shell__brand">
           <button className="icon-btn sidebar-toggle" aria-label={narrow ? "关闭导航" : "收起导航"} title="展开 / 收起导航（⌘/Ctrl+B）" onClick={toggleSidebar}><Icon name="panel-left" size={14} /></button>
           <span className="app-shell__brand-name">
-            Aham <em>Voice</em>
+            Orchisky <em>Voice</em>
           </span>
         </div>
         <nav className="app-shell__sidebar-nav" aria-label="主导航">
@@ -226,7 +226,7 @@ export function AppShell() {
                   onClick={() => setMobileOpen(false)}
                   end={item.end}
                   className={({ isActive }) =>
-                    cn("nav-item", (isActive || (item.to === "/app/recordings" && location.pathname.startsWith("/app/recordings/") && location.pathname !== "/app/recordings/new")) && "is-active")
+                    cn("nav-item", isActive && "is-active")
                   }
                 >
                   <Icon name={item.icon} size={14} className="nav-item__icon" />

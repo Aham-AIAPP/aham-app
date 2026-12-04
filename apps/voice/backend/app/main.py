@@ -107,14 +107,18 @@ def save_user_config(updates: dict[str, Any]) -> dict[str, Any]:
     data.update(updates)
     BASE.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
+    # 配置里有 API Key：临时文件只允许本用户读写，替换后 config.json 保持 0600。
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.chmod(tmp, 0o600)  # 残留的旧临时文件不会被 os.open 改权限，这里补一次
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
     tmp.replace(CONFIG_PATH)
     return data
 
 
 DEFAULT_LLM_API_BASE = "https://api.deepseek.com"
-DEFAULT_LLM_MODEL = "deepseek-v4-flash"
+# deepseek-v4-flash 已是旧名称（DeepSeek 转发到 V4.1-Flash），改用当前名称。
+DEFAULT_LLM_MODEL = "deepseek-flash"
 
 
 def get_llm_config() -> tuple[str, str, str]:
@@ -254,32 +258,8 @@ def parse_local_time(value: str | None) -> datetime | None:
         return None
 
 
-INITIAL_PASSWORD_ENV = "NEWVOICE_INITIAL_PASSWORD"
-
-
-def configured_initial_password() -> str | None:
-    """返回部署时设置的初始密码；没有设置或为空时返回 None。代码里不再写默认值。"""
-    return os.environ.get(INITIAL_PASSWORD_ENV) or None
-
-
 def initial_password() -> str:
-    """新建、导入和重置用户时使用的初始密码；部署没有设置时拒绝操作。"""
-    value = configured_initial_password()
-    if value is None:
-        raise HTTPException(status_code=500, detail=f"服务端没有设置 {INITIAL_PASSWORD_ENV}，不能设置初始密码。")
-    return value
-
-
-def bootstrap_password() -> str:
-    """启动时补齐空密码和创建 administrator 用的密码。
-
-    没有设置初始密码时用随机值，服务照常启动；这些账号要由管理员在设置初始密码后重置。
-    """
-    value = configured_initial_password()
-    if value is None:
-        print(f"警告：没有设置 {INITIAL_PASSWORD_ENV}，空密码账号和新建的 administrator 使用随机密码。", file=sys.stderr)
-        return secrets.token_urlsafe(24)
-    return value
+    return os.environ.get("NEWVOICE_INITIAL_PASSWORD", "orchisky888888")
 
 
 def hash_password(password: str) -> str:
@@ -548,6 +528,20 @@ def ensure_schema() -> None:
                 created_by text,
                 created_at text not null
             );
+            create table if not exists voiceprint_match_scores (
+                id text primary key,
+                recording_id text not null,
+                speaker text not null,
+                best_name text,
+                best_voiceprint_id text,
+                best_score real,
+                second_name text,
+                second_score real,
+                margin real,
+                hit_count integer,
+                threshold real,
+                created_at text not null
+            );
             create table if not exists audit (
                 id text primary key,
                 created_at text not null,
@@ -583,6 +577,7 @@ def ensure_schema() -> None:
         recording_cols = {row["name"] for row in conn.execute("pragma table_info(recordings)").fetchall()}
         recording_migrations = {
             "expected_speakers": "integer",
+            "context_text": "text",
         }
         for column, definition in recording_migrations.items():
             if column not in recording_cols:
@@ -711,10 +706,13 @@ def ensure_schema() -> None:
             conn.execute("update speaker_profiles set scope = case when team_id is null then 'global' else 'team' end")
         if "note" not in profile_cols:
             conn.execute("alter table speaker_profiles add column note text")
+        if "embedding" not in profile_cols:
+            # 声纹 embedding 缓存（2026-12-04 起）：192 维 CAM++ 向量 JSON，匹配时直接比对，
+            # 不再对每个档案重复提 embedding。旧档案无 embedding 时匹配回退到双文件验证并顺手补缓存。
+            conn.execute("alter table speaker_profiles add column embedding text")
         # 演示团队 / 演示用户（销售一组·项目调研组 / 陈思源·林伟·韩雪·赵敏）的播种已移除——
         # 本部署只保留真实用户。仅保留下方的 administrator 引导账号。
-        startup_password = bootstrap_password()
-        default_hash = hash_password(startup_password)
+        default_hash = hash_password(initial_password())
         timestamp = now()
         conn.execute(
             """
@@ -753,7 +751,7 @@ def ensure_schema() -> None:
                     "active",
                     "local",
                     None,
-                    hash_password(startup_password),
+                    hash_password(initial_password()),
                     1,
                     0,
                     timestamp,
@@ -774,6 +772,7 @@ def ensure_schema() -> None:
                 values(?,?,?,?,?,?,?,?,?)
                 """,
                 [
+                    (str(uuid.uuid4()), "name", "李成豹", "manager", "[]", 1, 10, timestamp, timestamp),
                     (str(uuid.uuid4()), "local_username", "administrator", "admin", "[]", 1, 1, timestamp, timestamp),
                 ],
             )
@@ -1364,6 +1363,19 @@ def build_hotword_package(conn: sqlite3.Connection, rec: dict[str, Any], user: d
     overflow_rows = [row for row in ranked if row.get("id") not in selected_row_ids]
     add_rows(overflow_rows or dynamic_rows, limits["asr"], alias_limit=3)
 
+    # Muse-supplied background context: its terms ride as protected ASR terms
+    # so the next transcription hears them; they are versioned with the
+    # package like any other term.
+    ctx_used: list[str] = []
+    for term in context_terms(rec):
+        if term.lower() in selected_keys:
+            continue
+        if len(selected_terms) >= limits["asr"]:
+            break
+        selected_terms.append(term)
+        selected_keys.add(term.lower())
+        ctx_used.append(term)
+
     correction_terms = selected_terms[:]
     correction_keys = {term.lower() for term in correction_terms}
     replacement_map: dict[str, str] = {}
@@ -1402,6 +1414,7 @@ def build_hotword_package(conn: sqlite3.Connection, rec: dict[str, Any], user: d
         "correction_terms": correction_terms,
         "asr_terms_count": len(selected_terms),
         "correction_terms_count": len(correction_terms),
+        "context_terms_count": len(ctx_used),
         "protected_terms_count": sum(1 for row in selected_rows if int(row.get("protected") or 0)),
         "dynamic_terms_count": sum(1 for row in selected_rows if not int(row.get("protected") or 0)),
         "source_summary": source_counts,
@@ -1522,6 +1535,59 @@ def get_speaker_verifier() -> Any:
                     task=Tasks.speaker_verification, model=str(CAMPLUS), device=modelscope_device()
                 )
     return _speaker_verifier
+
+
+def extract_speaker_embedding(wav_path: str) -> list[float] | None:
+    """Extract a 192-dim CAM++ speaker embedding from one wav file.
+
+    Uses the speaker_verification pipeline with output_emb=True (single file).
+    Returns None if extraction fails. The embedding is compared with
+    cosine_similarity, which matches the pipeline's two-file score exactly.
+    """
+    try:
+        verifier = get_speaker_verifier()
+        result = verifier([str(wav_path)], output_emb=True)
+        embs = result.get("embs") if isinstance(result, dict) else None
+        if embs is None or len(embs) == 0:
+            return None
+        return [float(x) for x in embs[0]]
+    except Exception:
+        return None
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Cosine similarity of two embedding vectors (L2-normalised dot product).
+
+    Matches the speaker_verification pipeline's two-file score exactly
+    (verified: manual 0.32956 == pipeline 0.32956 on the same pair).
+    """
+    import math
+
+    if not a or len(a) != len(b):
+        return -1.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0 or nb == 0:
+        return -1.0
+    return dot / (na * nb)
+
+
+def cached_profile_embedding(profile: dict[str, Any]) -> list[float] | None:
+    """Parse a profile's cached embedding JSON; None if absent or invalid."""
+    raw = profile.get("embedding")
+    if not raw:
+        return None
+    try:
+        values = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(values, list) or len(values) != 192:
+        return None
+    try:
+        return [float(x) for x in values]
+    except (ValueError, TypeError):
+        return None
 
 
 def voiceprint_threshold_default() -> float:
@@ -1655,7 +1721,14 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
         float(settings["min_sample_seconds"]),
     )
     matches: dict[str, dict[str, Any]] = {}
+    match_details: list[dict[str, Any]] = []
     verifier = get_speaker_verifier()
+    # Profile embeddings are cached in speaker_profiles.embedding (192-dim JSON,
+    # written at enroll time and backfilled for older profiles). A profile
+    # without a cached embedding falls back to two-file verification.
+    profile_embeddings: dict[str, list[float] | None] = {
+        profile["id"]: cached_profile_embedding(profile) for profile in profiles
+    }
     with tempfile.TemporaryDirectory(dir=TMP) as tmp:
         tmpdir = Path(tmp)
         for spk, ranges in intervals.items():
@@ -1663,17 +1736,26 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
             for idx, (start, end) in enumerate(ranges):
                 sample = tmpdir / f"spk_{spk}_{idx}.wav"
                 extract_interval(Path(rec["file_path"]), sample, start, min(end, start + float(settings["max_sample_seconds"])))
-                for profile in profiles:
-                    try:
-                        with _asr_lock:
-                            result = verifier([str(sample), profile["sample_path"]])
-                    except Exception:
-                        continue
-                    if isinstance(result, list):
-                        result = result[0] if result else {}
-                    score = float(result.get("score", -1.0))
-                    if score >= 0:
-                        profile_scores[profile["id"]].append(score)
+                with _asr_lock:
+                    sample_emb = extract_speaker_embedding(str(sample))
+                    for profile in profiles:
+                        prof_emb = profile_embeddings.get(profile["id"])
+                        score = -1.0
+                        if prof_emb is not None and sample_emb is not None:
+                            # Cached profile embedding: one model call per
+                            # sample (not per sample x profile); cosine matches
+                            # the pipeline's two-file score exactly.
+                            score = cosine_similarity(sample_emb, prof_emb)
+                        else:
+                            try:
+                                result = verifier([str(sample), profile["sample_path"]])
+                            except Exception:
+                                continue
+                            if isinstance(result, list):
+                                result = result[0] if result else {}
+                            score = float(result.get("score", -1.0))
+                        if score >= 0:
+                            profile_scores[profile["id"]].append(score)
             name_results: dict[str, dict[str, Any]] = {}
             for profile in profiles:
                 scores = profile_scores.get(profile["id"], [])
@@ -1701,6 +1783,19 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
             best = ranked[0]
             second_score = float(ranked[1]["score"]) if len(ranked) > 1 else -1.0
             margin = float(best["score"]) - second_score if second_score >= 0 else 1.0
+            match_details.append(
+                {
+                    "speaker": spk,
+                    "best_name": best["name"],
+                    "best_voiceprint_id": best["voiceprint_id"],
+                    "best_score": round(float(best["score"]), 5),
+                    "second_name": ranked[1]["name"] if len(ranked) > 1 else None,
+                    "second_score": round(second_score, 5) if second_score >= 0 else None,
+                    "margin": round(margin, 5),
+                    "hit_count": int(best["hit_count"]),
+                    "threshold": float(best["threshold"]),
+                }
+            )
             if (
                 best["name"]
                 and float(best["score"]) >= float(best["threshold"])
@@ -1712,6 +1807,31 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
                     "voiceprint_id": best["voiceprint_id"] or None,
                     "score": round(float(best["score"]), 5),
                 }
+    if match_details:
+        with db() as conn:
+            conn.executemany(
+                """
+                insert into voiceprint_match_scores(id,recording_id,speaker,best_name,best_voiceprint_id,best_score,second_name,second_score,margin,hit_count,threshold,created_at)
+                values(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                [
+                    (
+                        str(uuid.uuid4()),
+                        str(rec.get("id")),
+                        d["speaker"],
+                        d["best_name"],
+                        d["best_voiceprint_id"],
+                        d["best_score"],
+                        d["second_name"],
+                        d["second_score"],
+                        d["margin"],
+                        d["hit_count"],
+                        d["threshold"],
+                        now(),
+                    )
+                    for d in match_details
+                ],
+            )
     return matches
 
 
@@ -1733,6 +1853,29 @@ def valid_asr_hotword(text: str) -> bool:
     if _FORMAL_ORG_MARKER.search(value):
         return False
     return True
+
+
+def context_terms(rec: dict[str, Any]) -> list[str]:
+    """Extract short speakable terms from a recording's context text.
+
+    Context is free-form background (customer, project, materials) supplied
+    by Muse before transcription. Only terms that pass the ASR hotword
+    rules are kept; short codes and org full names are dropped (they are
+    already covered by the hotword table when relevant).
+    """
+    text = str(rec.get("context_text") or "")
+    if not text:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[^\w\u4e00-\u9fff]+", text):
+        token = token.strip()
+        if not token or token.lower() in seen:
+            continue
+        seen.add(token.lower())
+        if valid_asr_hotword(token):
+            terms.append(token)
+    return terms
 
 
 def hotword_prompt(conn: sqlite3.Connection) -> str:
@@ -2021,15 +2164,18 @@ def sentence_info_to_transcript_segments(
     return merge_transcript_items(items)
 
 
-def transcribe_recording(recording_id: str, user: dict[str, Any], segment_seconds: int = 60) -> dict[str, Any]:
+def transcribe_recording(recording_id: str, user: dict[str, Any], segment_seconds: int = 60, preserve: bool = True) -> dict[str, Any]:
     with db() as conn:
         rec = can_access_recording(conn, recording_id, user)
         task_id = create_task(conn, recording_id, rec["title"], "VAD+说话人分离转写")
         conn.execute("update recordings set asr_status = ?, updated_at = ? where id = ?", ("running", now(), recording_id))
+        # 重转写只换逐字稿；纪要（含外部写入的）和情绪默认保留（preserve=True）。
+        # preserve=False 时恢复旧行为：清空纪要和情绪，summary_status 回 pending。
         conn.execute("delete from transcript_segments where recording_id = ?", (recording_id,))
-        conn.execute("delete from summaries where recording_id = ?", (recording_id,))
-        conn.execute("delete from emotion_analyses where recording_id = ?", (recording_id,))
-        conn.execute("update recordings set summary_status = ? where id = ?", ("pending", recording_id))
+        if not preserve:
+            conn.execute("delete from summaries where recording_id = ?", (recording_id,))
+            conn.execute("delete from emotion_analyses where recording_id = ?", (recording_id,))
+            conn.execute("update recordings set summary_status = ? where id = ?", ("pending", recording_id))
         conn.commit()
 
     try:
@@ -2054,11 +2200,14 @@ def transcribe_recording(recording_id: str, user: dict[str, Any], segment_second
             generate_kwargs["preset_spk_num"] = int(expected_spk)
         with _asr_lock:
             result = model.generate(**generate_kwargs)
-        if not result:
-            raise RuntimeError("ASR returned empty result")
-        sentence_info = result[0].get("sentence_info") or []
+        sentence_info = (result[0].get("sentence_info") or []) if result else []
         if not sentence_info:
-            raise RuntimeError("ASR did not return sentence_info with speaker labels")
+            # 没有识别到说话（静音、太短或只有噪声）：按正常完成处理，纪要阶段写「无有效语音」，不再重试。
+            with db() as conn:
+                conn.execute("update recordings set asr_status = ?, updated_at = ? where id = ?", ("done", now(), recording_id))
+                update_task(conn, task_id, "done", 100)
+                audit(conn, user, "recording", f"录音里没有识别到说话内容：{rec['title']}。")
+            return {"recording_id": recording_id, "segments": 0, "speakers": 0, "no_speech": True}
         with db() as conn:
             update_task(conn, task_id, "running", 82)
         speaker_matches = match_speaker_profiles(rec, sentence_info)
@@ -2435,6 +2584,9 @@ def next_summary_version(conn: sqlite3.Connection, recording_id: str) -> int:
     return int(current or 0) + 1
 
 
+NO_SPEECH_SUMMARY = "## 无有效语音\n\n这段录音里没有识别到说话内容，可能是静音、录音太短或只有环境声。"
+
+
 async def summarize_recording(recording_id: str, user: dict[str, Any]) -> dict[str, Any]:
     with db() as conn:
         rec = can_access_recording(conn, recording_id, user)
@@ -2442,7 +2594,20 @@ async def summarize_recording(recording_id: str, user: dict[str, Any]) -> dict[s
             raise HTTPException(status_code=409, detail="transcript is not ready")
         text = transcript_text(conn, recording_id)
         if not text.strip():
-            raise HTTPException(status_code=409, detail="transcript is empty")
+            # 无有效语音：直接写一份说明性纪要，不调用大模型。
+            conn.execute("update summaries set is_current = 0 where recording_id = ?", (recording_id,))
+            summary_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                insert into summaries(id,recording_id,content,model,created_at,version,instruction,base_summary_id,is_current)
+                values(?,?,?,?,?,?,?,?,?)
+                """,
+                (summary_id, recording_id, NO_SPEECH_SUMMARY, "none", now(), next_summary_version(conn, recording_id), None, None, 1),
+            )
+            conn.execute("update recordings set summary_status = ?, updated_at = ? where id = ?", ("done", now(), recording_id))
+            audit(conn, user, "summary", f"无有效语音，未调用大模型：{rec['title']}。")
+            conn.commit()
+            return {"recording_id": recording_id, "model": "none", "summary_id": summary_id, "no_speech": True}
         task_id = create_task(conn, recording_id, rec["title"], "云端纪要")
         conn.execute("update recordings set summary_status = ?, updated_at = ? where id = ?", ("running", now(), recording_id))
         version = next_summary_version(conn, recording_id)
@@ -2476,6 +2641,43 @@ async def summarize_recording(recording_id: str, user: dict[str, Any]) -> dict[s
             update_task(conn, task_id, "failed", 100, str(exc))
             audit(conn, user, "summary", f"DeepSeek 调用失败：{rec['title']}。")
         raise HTTPException(status_code=500, detail=f"summary generation failed: {exc}") from exc
+
+
+def set_recording_summary(recording_id: str, content: str, user: dict[str, Any], model: str = "muse", append: bool = False) -> dict[str, Any]:
+    """Store an externally produced summary (e.g. written by Muse) as the
+    current summary. Appending concatenates onto the current content, so a
+    long summary can be written in parts. A retranscribe wipes summaries,
+    so call this after any retranscribe.
+    """
+    content = content or ""
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="纪要内容不能为空")
+    if len(content.encode("utf-8")) > 100000:
+        raise HTTPException(status_code=400, detail="纪要内容过长（上限 100KB）")
+    with db() as conn:
+        rec = can_access_recording(conn, recording_id, user)
+        if rec["asr_status"] != "done":
+            raise HTTPException(status_code=409, detail="transcript is not ready")
+        if append:
+            row = conn.execute(
+                "select content from summaries where recording_id = ? and is_current = 1 order by version desc limit 1",
+                (recording_id,),
+            ).fetchone()
+            if row and row["content"]:
+                content = row["content"] + content
+        version = next_summary_version(conn, recording_id)
+        summary_id = str(uuid.uuid4())
+        conn.execute("update summaries set is_current = 0 where recording_id = ?", (recording_id,))
+        conn.execute(
+            """
+            insert into summaries(id,recording_id,content,model,created_at,version,instruction,base_summary_id,is_current)
+            values(?,?,?,?,?,?,?,?,?)
+            """,
+            (summary_id, recording_id, content, model, now(), version, None, None, 1),
+        )
+        conn.execute("update recordings set summary_status = ?, updated_at = ? where id = ?", ("done", now(), recording_id))
+        audit(conn, user, "summary", f"写入外部纪要：{rec['title']}，模型 {model}，版本 {version}。")
+    return {"recording_id": recording_id, "model": model, "summary_id": summary_id, "version": version, "chars": len(content)}
 
 
 def summary_payload(rec: dict[str, Any], summary: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -3010,6 +3212,41 @@ def startup() -> None:
     _start_cleanup_loop()
 
 
+
+def authenticate_user(conn: sqlite3.Connection, username: str, password: str) -> dict[str, Any]:
+    """校验账号密码，锁定规则与网页登录一致；手机端登录（经上传网关）使用。"""
+    user = rowdict(
+        conn.execute(
+            """
+            select * from users
+            where lower(coalesce(username, id)) = lower(?)
+               or lower(id) = lower(?)
+               or lower(coalesce(email, '')) = lower(?)
+               or coalesce(mobile, '') = ?
+               or lower(coalesce(wecom_userid, '')) = lower(?)
+            limit 1
+            """,
+            (username, username, username, username, username),
+        ).fetchone()
+    )
+    if not user:
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    if user.get("status") != "active":
+        raise HTTPException(status_code=403, detail="账号已停用")
+    if user.get("locked_until") and user["locked_until"] > now():
+        raise HTTPException(status_code=423, detail=f"账号已锁定到 {user['locked_until']}")
+    if not verify_password(password, user.get("password_hash")):
+        failed = int(user.get("failed_login_count") or 0) + 1
+        locked_until = (datetime.now() + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S") if failed >= 5 else None
+        conn.execute(
+            "update users set failed_login_count = ?, locked_until = ?, updated_at = ? where id = ?",
+            (failed, locked_until, now(), user["id"]),
+        )
+        conn.commit()
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    return user
+
+
 @app.post("/api/auth/login")
 def login(payload: dict[str, str]) -> dict[str, Any]:
     username = (payload.get("username") or payload.get("user_id") or "").strip()
@@ -3092,7 +3329,7 @@ def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 大模型（LLM）配置端点 —— 对齐 aham-voice 开源版。
 # 配置是全局单份(存 config.json),读取对登录用户开放;写入/测试限管理员
-# (多用户版语义,不同于单机版的全放行)。
+# (orchisky 多用户语义,不同于 aham 单用户的全放行)。
 # ---------------------------------------------------------------------------
 def _settings_view() -> dict[str, Any]:
     api_key, base, model = get_llm_config()
@@ -3776,12 +4013,18 @@ def recordings(
 ) -> list[dict[str, Any]]:
     where, args = recording_filter_where(user, scope, q, meeting_type)
     with db() as conn:
+        # 录音库按录音时间排序：钉钉同步的录音取钉钉里的录制开始时间，网页上传的取上传时间。
+        # 改标题、重新生成纪要只会更新 updated_at，不再打乱列表顺序。
         rows = conn.execute(
             f"""
-            select recordings.* from recordings
+            select recordings.*,
+              coalesce((select datetime(s.source_start/1000,'unixepoch','+8 hours') from recording_sources s
+                        where s.recording_id = recordings.id and s.source_start is not null limit 1),
+                       recordings.created_at) as recorded_at
+            from recordings
             left join users on users.id = recordings.owner_id
             where {where}
-            order by recordings.updated_at desc
+            order by recorded_at desc, recordings.created_at desc, recordings.id
             """,
             args,
         ).fetchall()
@@ -3797,18 +4040,19 @@ def upload_recording(
     tag: str = Form(""),
     auto_process: bool = Form(True),
     expected_speakers: int | None = Form(None),
+    context_text: str = Form(""),
     user: dict[str, Any] = Depends(current_user),
 ) -> dict[str, Any]:
     return create_recording(
         background_tasks, file, title, meeting_type, tag, auto_process,
-        expected_speakers, user,
+        expected_speakers, context_text, user,
     )
 
 
 def create_recording(
     background_tasks: BackgroundTasks, file: UploadFile, title: str,
     meeting_type: str, tag: str, auto_process: bool,
-    expected_speakers: int | None, user: dict[str, Any],
+    expected_speakers: int | None, context_text: str, user: dict[str, Any],
 ) -> dict[str, Any]:
     """Shared recording business service. Caller must authenticate its principal."""
     if user["role"] == "admin":
@@ -3848,8 +4092,8 @@ def create_recording(
         with db() as conn:
             conn.execute(
                 """
-                insert into recordings(id,title,filename,file_path,meeting_type,tag,owner_id,team_id,duration,duration_label,asr_status,summary_status,expected_speakers,created_at,updated_at)
-                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                insert into recordings(id,title,filename,file_path,meeting_type,tag,owner_id,team_id,duration,duration_label,asr_status,summary_status,expected_speakers,context_text,created_at,updated_at)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rec_id,
@@ -3865,6 +4109,7 @@ def create_recording(
                     "queued" if auto_process else "pending",
                     "pending",
                     (expected_speakers if (expected_speakers and 2 <= expected_speakers <= 50) else None),
+                    context_text or "",
                     now(),
                     now(),
                 ),
@@ -4023,9 +4268,44 @@ def recording_audio(recording_id: str, user: dict[str, Any] = Depends(current_us
 
 
 @app.post("/api/recordings/{recording_id}/transcribe")
-def transcribe_api(recording_id: str, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
-    job_id=voice_integration.enqueue(recording_id,user['id'],'transcribe_only')
-    return {'recording_id':recording_id,'job_id':job_id,'status':'queued'}
+def transcribe_api(recording_id: str, payload: dict[str, Any] | None = None, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    preserve = True
+    if payload is not None:
+        preserve = bool(payload.get("preserve", payload.get("preserve_summary", True)))
+    job_id=voice_integration.enqueue(recording_id,user['id'],'transcribe_only',params={'preserve':preserve})
+    return {'recording_id':recording_id,'job_id':job_id,'status':'queued','preserve':preserve}
+
+
+@app.post("/api/recordings/{recording_id}/summary")
+def set_summary_api(recording_id: str, payload: dict[str, Any], user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    return set_recording_summary(
+        recording_id,
+        str(payload.get("content") or ""),
+        user,
+        model=str(payload.get("model") or "muse"),
+        append=bool(payload.get("append", False)),
+    )
+
+
+@app.patch("/api/recordings/{recording_id}/context")
+def set_context_api(recording_id: str, payload: dict[str, Any], user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    context = payload.get("context")
+    if context is None:
+        raise HTTPException(status_code=400, detail="context 不能为空")
+    if not isinstance(context, str):
+        raise HTTPException(status_code=400, detail="context 应为字符串")
+    if len(context.encode("utf-8")) > 100000:
+        raise HTTPException(status_code=400, detail="上下文过长（上限 100KB）")
+    with db() as conn:
+        rec = can_access_recording(conn, recording_id, user)
+        conn.execute("update recordings set context_text = ?, updated_at = ? where id = ?", (context, now(), recording_id))
+        audit(conn, user, "recording", f"设置录音上下文：{rec['title']}，{len(context)} 字。")
+    return {
+        "recording_id": recording_id,
+        "context_chars": len(context),
+        "context_preview": context[:200],
+        "note": "上下文只对之后开始的转写生效；已完成转写的录音需重转写才会用到。",
+    }
 
 
 @app.post("/api/recordings/{recording_id}/summarize")
@@ -4557,6 +4837,62 @@ def create_voiceprint_from_recording(payload: dict[str, Any], user: dict[str, An
     if total_duration < 5:
         raise HTTPException(status_code=400, detail="selected voiceprint samples must be at least 5 seconds in total")
 
+    # 幂等 guard：同一人、同一批样本段重复建档时返回已有档案，不再新建。
+    # candidate_sample_rows 是确定性的，两次调用挑出同一批段，之前因此每人建了两份。
+    if not profile_id:
+        cand_sig = tuple(sorted((recording_id, str(row["id"])) for row in rows))
+        with db() as conn:
+            for prow in conn.execute(
+                "select id from speaker_profiles where name = ? and owner_id = ? and scope = ? and active = 1",
+                (name, user["id"], requested_scope),
+            ).fetchall():
+                sig = tuple(sorted(
+                    (r[0], r[1])
+                    for r in conn.execute(
+                        "select recording_id, segment_id from speaker_samples where profile_id = ?",
+                        (prow["id"],),
+                    ).fetchall()
+                ))
+                if sig == cand_sig:
+                    reused_id = prow["id"]
+                    break
+            else:
+                reused_id = None
+        if reused_id:
+            with db() as conn:
+                updated_segments = 0
+                if update_current:
+                    cursor = conn.execute(
+                        """
+                        update transcript_segments
+                        set speaker_name = ?, voiceprint_id = ?
+                        where recording_id = ? and speaker = ?
+                        """,
+                        (name, reused_id, recording_id, speaker),
+                    )
+                    updated_segments = cursor.rowcount
+                    conn.execute("update recordings set updated_at = ? where id = ?", (now(), recording_id))
+                audit(
+                    conn,
+                    user,
+                    "voiceprint.create",
+                    f"{user['name']} 从录音《{rec['title']}》的 Speaker {speaker} 保存{name}声纹，样本 {len(rows)} 段（已有相同样本的档案，复用）。",
+                )
+                profile = rowdict(
+                    conn.execute(
+                        "select id,name,note,owner_id,team_id,scope,threshold,active,created_at from speaker_profiles where id = ?",
+                        (reused_id,),
+                    ).fetchone()
+                )
+            return {
+                "profile": normalize_profile(profile),
+                "sample_count": len(rows),
+                "sample_duration": total_duration,
+                "sample_duration_label": seconds_label(total_duration),
+                "updated_segments": updated_segments,
+                "reused_existing": True,
+            }
+
     final_profile_id = profile_id or str(uuid.uuid4())
     target = VOICEPRINTS / f"{final_profile_id}.wav"
     with tempfile.TemporaryDirectory(dir=TMP) as tmp:
@@ -4615,7 +4951,7 @@ def create_voiceprint_from_recording(payload: dict[str, Any], user: dict[str, An
             cursor = conn.execute(
                 """
                 update transcript_segments
-                set speaker_name = ?, voiceprint_id = ?, speaker_confidence = null
+                set speaker_name = ?, voiceprint_id = ?
                 where recording_id = ? and speaker = ?
                 """,
                 (name, final_profile_id, recording_id, speaker),
@@ -4634,6 +4970,12 @@ def create_voiceprint_from_recording(payload: dict[str, Any], user: dict[str, An
                 (final_profile_id,),
             ).fetchone()
         )
+    # 缓存声纹 embedding（192 维 CAM++ 向量）：匹配时直接比对向量，不再对每个档案重复提 embedding。
+    # 提取失败不阻塞建档（匹配时回退到双文件验证）；embedding 缺失的旧档案由回填脚本补。
+    embedding = extract_speaker_embedding(str(target))
+    if embedding is not None:
+        with db() as conn:
+            conn.execute("update speaker_profiles set embedding = ? where id = ?", (json.dumps(embedding), final_profile_id))
     return {
         "profile": normalize_profile(profile),
         "sample_count": len(rows),
@@ -4661,7 +5003,7 @@ def patch_recording_speaker(recording_id: str, speaker: str, payload: dict[str, 
         cursor = conn.execute(
             """
             update transcript_segments
-            set speaker_name = ?, voiceprint_id = coalesce(?, voiceprint_id), speaker_confidence = null
+            set speaker_name = ?, voiceprint_id = coalesce(?, voiceprint_id)
             where recording_id = ? and speaker = ?
             """,
             (name, profile_id, recording_id, speaker),
