@@ -78,6 +78,9 @@ def ensure_schema():
         have={r[1] for r in c.execute('pragma table_info(recording_sources)')}
         for col in CUSTOMER_COLUMNS:
             if col not in have:c.execute(f'alter table recording_sources add column {col} text')
+        # 任务参数（2026-12-04 起）：重转写保留选项等，随任务走。旧版本代码不读这列，新增列向下兼容。
+        job_cols={r[1] for r in c.execute('pragma table_info(voice_jobs)')}
+        if 'params' not in job_cols:c.execute("alter table voice_jobs add column params text")
         # 企业微信通知记录（2026-11-23 起）：每个对象每类通知只发一次。
         c.execute('''create table if not exists voice_notifications(
           id text primary key, target_id text not null, kind text not null, status text not null,
@@ -104,7 +107,7 @@ def owner(user_id):
         return core().normalize_user(dict(row))
 
 
-def enqueue(recording_id, user_id, stage='transcribe', source_id=None, reset=False, connection=None):
+def enqueue(recording_id, user_id, stage='transcribe', source_id=None, reset=False, connection=None, params=None):
     m = core()
     with (nullcontext(connection) if connection is not None else m.db()) as c:
         if connection is None:c.execute("BEGIN IMMEDIATE")
@@ -122,8 +125,8 @@ def enqueue(recording_id, user_id, stage='transcribe', source_id=None, reset=Fal
         if reset:
             c.execute("update recordings set asr_status='queued',summary_status='pending',updated_at=? where id=?",(m.now(),recording_id))
         job_id = str(uuid.uuid4())
-        c.execute("insert into voice_jobs(id,owner_id,source_id,recording_id,stage,created_at,updated_at) values(?,?,?,?,?,?,?)",
-                  (job_id,user_id,source_id,recording_id,stage,timestamp(),timestamp()))
+        c.execute("insert into voice_jobs(id,owner_id,source_id,recording_id,stage,params,created_at,updated_at) values(?,?,?,?,?,?,?,?)",
+                  (job_id,user_id,source_id,recording_id,stage,json.dumps(params,ensure_ascii=False) if params is not None else None,timestamp(),timestamp()))
         return job_id
 
 
@@ -517,17 +520,20 @@ async def identify_customer(recording_id,user):
         m.can_access_recording(c,recording_id,user)
         text='\n'.join(r[0] for r in c.execute('select text from transcript_segments where recording_id=? order by start_sec,id',(recording_id,)))
         row=c.execute('select content from summaries where recording_id=? order by is_current desc,version desc limit 1',(recording_id,)).fetchone()
+        ctx=c.execute('select context_text from recordings where id=?',(recording_id,)).fetchone()
         roster=customer_roster(c)
         hints=speaker_hints(c,recording_id,roster)
     summary=row[0] if row else ''
+    context=(ctx[0] or '') if ctx else ''
     if len(text.strip())<80:
         return {'customer_status':'无法判断','customer_name':'','customer_candidate':'','customer_evidence':'转写内容过少'}
-    corpus=text+'\n'+summary
+    corpus=text+'\n'+summary+'\n'+context
     transcript=text if len(text)<=100000 else text[:50000]+'\n…\n'+text[-50000:]
     key,base,model=m.get_llm_config()
     if not key:raise ValueError('未配置纪要模型')
     import httpx
     material={'summary':summary[:6000],'transcript':transcript,'candidates_in_transcript':roster_candidates(corpus,roster)}
+    if context:material['context']=context[:2000]
     if hints:material['speaker_hints']=hints
     payload={'model':model,'temperature':0.1,'max_tokens':300,
       'messages':[{'role':'system','content':CUSTOMER_PROMPT},
@@ -833,7 +839,10 @@ def run_job(job):
         update_job(job['id'],status='done',stage='done',error=None,attempt=0)
         return
     if stage in ('transcribe_only','summary_only'):
-        if stage=='transcribe_only':m.transcribe_recording(rid,user)
+        if stage=='transcribe_only':
+            try:job_params=json.loads(job.get('params') or '{}')
+            except ValueError:job_params={}
+            m.transcribe_recording(rid,user,preserve=bool(job_params.get('preserve',True)))
         else:asyncio.run(m.summarize_recording(rid,user))
         update_job(job['id'],status='done',stage='done',error=None,attempt=0)
         return
@@ -1342,8 +1351,10 @@ def install(app):
             if action=='retranscribe':
                 rid=str(args.get('recording_id') or '').strip()
                 if not rid:raise HTTPException(400,'recording_id 不能为空')
-                job_id=enqueue(rid,user['id'],'transcribe_only')
-                return {'recording_id':rid,'job_id':job_id,'status':'queued','warning':'重转写会清空已有逐字稿、纪要和情绪分析；纪要要在重转写完成后再写'}
+                preserve=bool(args.get('preserve_summary',True))
+                job_id=enqueue(rid,user['id'],'transcribe_only',params={'preserve':preserve})
+                warning='重转写只换逐字稿，保留已有纪要和情绪分析' if preserve else '重转写会清空已有逐字稿、纪要和情绪分析；纪要要在重转写完成后再写'
+                return {'recording_id':rid,'job_id':job_id,'status':'queued','preserve':preserve,'warning':warning}
             if action=='set_context':return set_context_action(args,user)
             if action=='set_summary':return set_summary_action(args,user)
             if action=='push_summary':

@@ -28,7 +28,8 @@ def recover():
 def claim():
     with m.db() as c:
         c.execute('BEGIN IMMEDIATE')
-        row=c.execute("select * from voice_jobs where status in ('queued','retry') and available_at<=? order by created_at,id limit 1",(time.time(),)).fetchone()
+        # 情绪分析优先于转写/纪要：情绪是轻量附加任务，别让它在长转写后面排队。
+        row=c.execute("select * from voice_jobs where status in ('queued','retry') and available_at<=? order by case when stage=? then 0 else 1 end,created_at,id limit 1",(time.time(),v.EMOTION_STAGE)).fetchone()
         if not row:return None
         c.execute("update voice_jobs set status='running',updated_at=? where id=?",(v.timestamp(),row['id']))
         return dict(row)

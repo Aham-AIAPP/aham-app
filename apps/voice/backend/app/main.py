@@ -2092,16 +2092,18 @@ def sentence_info_to_transcript_segments(
     return merge_transcript_items(items)
 
 
-def transcribe_recording(recording_id: str, user: dict[str, Any], segment_seconds: int = 60) -> dict[str, Any]:
+def transcribe_recording(recording_id: str, user: dict[str, Any], segment_seconds: int = 60, preserve: bool = True) -> dict[str, Any]:
     with db() as conn:
         rec = can_access_recording(conn, recording_id, user)
         task_id = create_task(conn, recording_id, rec["title"], "VAD+说话人分离转写")
         conn.execute("update recordings set asr_status = ?, updated_at = ? where id = ?", ("running", now(), recording_id))
-        # 注意：重转写会清空已有逐字稿、纪要（含外部写入的）和情绪分析；纪要必须在重转写完成后再写。
+        # 重转写只换逐字稿；纪要（含外部写入的）和情绪默认保留（preserve=True）。
+        # preserve=False 时恢复旧行为：清空纪要和情绪，summary_status 回 pending。
         conn.execute("delete from transcript_segments where recording_id = ?", (recording_id,))
-        conn.execute("delete from summaries where recording_id = ?", (recording_id,))
-        conn.execute("delete from emotion_analyses where recording_id = ?", (recording_id,))
-        conn.execute("update recordings set summary_status = ? where id = ?", ("pending", recording_id))
+        if not preserve:
+            conn.execute("delete from summaries where recording_id = ?", (recording_id,))
+            conn.execute("delete from emotion_analyses where recording_id = ?", (recording_id,))
+            conn.execute("update recordings set summary_status = ? where id = ?", ("pending", recording_id))
         conn.commit()
 
     try:
@@ -4194,9 +4196,12 @@ def recording_audio(recording_id: str, user: dict[str, Any] = Depends(current_us
 
 
 @app.post("/api/recordings/{recording_id}/transcribe")
-def transcribe_api(recording_id: str, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
-    job_id=voice_integration.enqueue(recording_id,user['id'],'transcribe_only')
-    return {'recording_id':recording_id,'job_id':job_id,'status':'queued'}
+def transcribe_api(recording_id: str, payload: dict[str, Any] | None = None, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    preserve = True
+    if payload is not None:
+        preserve = bool(payload.get("preserve", payload.get("preserve_summary", True)))
+    job_id=voice_integration.enqueue(recording_id,user['id'],'transcribe_only',params={'preserve':preserve})
+    return {'recording_id':recording_id,'job_id':job_id,'status':'queued','preserve':preserve}
 
 
 @app.post("/api/recordings/{recording_id}/summary")

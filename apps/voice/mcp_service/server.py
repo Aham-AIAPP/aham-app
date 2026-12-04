@@ -209,9 +209,9 @@ def create_app(auth,backend):
         return await call('set_context',{'recording_id':recording_id,'source_uuid':source_uuid,'context':context})
 
     @m.tool(annotations=manage)
-    async def voice_retranscribe(recording_id:str)->dict:
-        """对录音重新转写，用当前热词和上下文。需要 voice:manage。注意：重转写会清空已有逐字稿、纪要和情绪分析，纪要要在重转写完成后再写。返回 job_id，可用 voice_sync_status 跟踪。"""
-        return await call('retranscribe',{'recording_id':recording_id})
+    async def voice_retranscribe(recording_id:str,preserve_summary:bool=True)->dict:
+        """对录音重新转写，用当前热词和上下文。需要 voice:manage。默认保留已有纪要和情绪分析（preserve_summary=True，只换逐字稿）；传 preserve_summary=False 恢复旧行为（清空纪要和情绪，纪要要在重转写完成后再写）。返回 job_id，可用 voice_sync_status 跟踪。"""
+        return await call('retranscribe',{'recording_id':recording_id,'preserve_summary':preserve_summary})
 
     @m.tool(annotations=manage)
     async def voice_set_summary(recording_id:str,content:str,model:str='muse',append:bool=False)->dict:
