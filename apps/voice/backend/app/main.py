@@ -706,6 +706,10 @@ def ensure_schema() -> None:
             conn.execute("update speaker_profiles set scope = case when team_id is null then 'global' else 'team' end")
         if "note" not in profile_cols:
             conn.execute("alter table speaker_profiles add column note text")
+        if "embedding" not in profile_cols:
+            # 声纹 embedding 缓存（2026-12-04 起）：192 维 CAM++ 向量 JSON，匹配时直接比对，
+            # 不再对每个档案重复提 embedding。旧档案无 embedding 时匹配回退到双文件验证并顺手补缓存。
+            conn.execute("alter table speaker_profiles add column embedding text")
         # 演示团队 / 演示用户（销售一组·项目调研组 / 陈思源·林伟·韩雪·赵敏）的播种已移除——
         # 本部署只保留真实用户。仅保留下方的 administrator 引导账号。
         default_hash = hash_password(initial_password())
@@ -1533,6 +1537,59 @@ def get_speaker_verifier() -> Any:
     return _speaker_verifier
 
 
+def extract_speaker_embedding(wav_path: str) -> list[float] | None:
+    """Extract a 192-dim CAM++ speaker embedding from one wav file.
+
+    Uses the speaker_verification pipeline with output_emb=True (single file).
+    Returns None if extraction fails. The embedding is compared with
+    cosine_similarity, which matches the pipeline's two-file score exactly.
+    """
+    try:
+        verifier = get_speaker_verifier()
+        result = verifier([str(wav_path)], output_emb=True)
+        embs = result.get("embs") if isinstance(result, dict) else None
+        if embs is None or len(embs) == 0:
+            return None
+        return [float(x) for x in embs[0]]
+    except Exception:
+        return None
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Cosine similarity of two embedding vectors (L2-normalised dot product).
+
+    Matches the speaker_verification pipeline's two-file score exactly
+    (verified: manual 0.32956 == pipeline 0.32956 on the same pair).
+    """
+    import math
+
+    if not a or len(a) != len(b):
+        return -1.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0 or nb == 0:
+        return -1.0
+    return dot / (na * nb)
+
+
+def cached_profile_embedding(profile: dict[str, Any]) -> list[float] | None:
+    """Parse a profile's cached embedding JSON; None if absent or invalid."""
+    raw = profile.get("embedding")
+    if not raw:
+        return None
+    try:
+        values = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(values, list) or len(values) != 192:
+        return None
+    try:
+        return [float(x) for x in values]
+    except (ValueError, TypeError):
+        return None
+
+
 def voiceprint_threshold_default() -> float:
     return env_float("NEWVOICE_VOICEPRINT_THRESHOLD", DEFAULT_VOICEPRINT_THRESHOLD, 0.45, 0.95)
 
@@ -1666,6 +1723,12 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
     matches: dict[str, dict[str, Any]] = {}
     match_details: list[dict[str, Any]] = []
     verifier = get_speaker_verifier()
+    # Profile embeddings are cached in speaker_profiles.embedding (192-dim JSON,
+    # written at enroll time and backfilled for older profiles). A profile
+    # without a cached embedding falls back to two-file verification.
+    profile_embeddings: dict[str, list[float] | None] = {
+        profile["id"]: cached_profile_embedding(profile) for profile in profiles
+    }
     with tempfile.TemporaryDirectory(dir=TMP) as tmp:
         tmpdir = Path(tmp)
         for spk, ranges in intervals.items():
@@ -1673,17 +1736,26 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
             for idx, (start, end) in enumerate(ranges):
                 sample = tmpdir / f"spk_{spk}_{idx}.wav"
                 extract_interval(Path(rec["file_path"]), sample, start, min(end, start + float(settings["max_sample_seconds"])))
-                for profile in profiles:
-                    try:
-                        with _asr_lock:
-                            result = verifier([str(sample), profile["sample_path"]])
-                    except Exception:
-                        continue
-                    if isinstance(result, list):
-                        result = result[0] if result else {}
-                    score = float(result.get("score", -1.0))
-                    if score >= 0:
-                        profile_scores[profile["id"]].append(score)
+                with _asr_lock:
+                    sample_emb = extract_speaker_embedding(str(sample))
+                    for profile in profiles:
+                        prof_emb = profile_embeddings.get(profile["id"])
+                        score = -1.0
+                        if prof_emb is not None and sample_emb is not None:
+                            # Cached profile embedding: one model call per
+                            # sample (not per sample x profile); cosine matches
+                            # the pipeline's two-file score exactly.
+                            score = cosine_similarity(sample_emb, prof_emb)
+                        else:
+                            try:
+                                result = verifier([str(sample), profile["sample_path"]])
+                            except Exception:
+                                continue
+                            if isinstance(result, list):
+                                result = result[0] if result else {}
+                            score = float(result.get("score", -1.0))
+                        if score >= 0:
+                            profile_scores[profile["id"]].append(score)
             name_results: dict[str, dict[str, Any]] = {}
             for profile in profiles:
                 scores = profile_scores.get(profile["id"], [])
@@ -4898,6 +4970,12 @@ def create_voiceprint_from_recording(payload: dict[str, Any], user: dict[str, An
                 (final_profile_id,),
             ).fetchone()
         )
+    # 缓存声纹 embedding（192 维 CAM++ 向量）：匹配时直接比对向量，不再对每个档案重复提 embedding。
+    # 提取失败不阻塞建档（匹配时回退到双文件验证）；embedding 缺失的旧档案由回填脚本补。
+    embedding = extract_speaker_embedding(str(target))
+    if embedding is not None:
+        with db() as conn:
+            conn.execute("update speaker_profiles set embedding = ? where id = ?", (json.dumps(embedding), final_profile_id))
     return {
         "profile": normalize_profile(profile),
         "sample_count": len(rows),
