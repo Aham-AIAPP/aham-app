@@ -528,6 +528,20 @@ def ensure_schema() -> None:
                 created_by text,
                 created_at text not null
             );
+            create table if not exists voiceprint_match_scores (
+                id text primary key,
+                recording_id text not null,
+                speaker text not null,
+                best_name text,
+                best_voiceprint_id text,
+                best_score real,
+                second_name text,
+                second_score real,
+                margin real,
+                hit_count integer,
+                threshold real,
+                created_at text not null
+            );
             create table if not exists audit (
                 id text primary key,
                 created_at text not null,
@@ -1650,6 +1664,7 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
         float(settings["min_sample_seconds"]),
     )
     matches: dict[str, dict[str, Any]] = {}
+    match_details: list[dict[str, Any]] = []
     verifier = get_speaker_verifier()
     with tempfile.TemporaryDirectory(dir=TMP) as tmp:
         tmpdir = Path(tmp)
@@ -1696,6 +1711,19 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
             best = ranked[0]
             second_score = float(ranked[1]["score"]) if len(ranked) > 1 else -1.0
             margin = float(best["score"]) - second_score if second_score >= 0 else 1.0
+            match_details.append(
+                {
+                    "speaker": spk,
+                    "best_name": best["name"],
+                    "best_voiceprint_id": best["voiceprint_id"],
+                    "best_score": round(float(best["score"]), 5),
+                    "second_name": ranked[1]["name"] if len(ranked) > 1 else None,
+                    "second_score": round(second_score, 5) if second_score >= 0 else None,
+                    "margin": round(margin, 5),
+                    "hit_count": int(best["hit_count"]),
+                    "threshold": float(best["threshold"]),
+                }
+            )
             if (
                 best["name"]
                 and float(best["score"]) >= float(best["threshold"])
@@ -1707,6 +1735,31 @@ def match_speaker_profiles(rec: dict[str, Any], sentence_info: list[dict[str, An
                     "voiceprint_id": best["voiceprint_id"] or None,
                     "score": round(float(best["score"]), 5),
                 }
+    if match_details:
+        with db() as conn:
+            conn.executemany(
+                """
+                insert into voiceprint_match_scores(id,recording_id,speaker,best_name,best_voiceprint_id,best_score,second_name,second_score,margin,hit_count,threshold,created_at)
+                values(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                [
+                    (
+                        str(uuid.uuid4()),
+                        str(rec.get("id")),
+                        d["speaker"],
+                        d["best_name"],
+                        d["best_voiceprint_id"],
+                        d["best_score"],
+                        d["second_name"],
+                        d["second_score"],
+                        d["margin"],
+                        d["hit_count"],
+                        d["threshold"],
+                        now(),
+                    )
+                    for d in match_details
+                ],
+            )
     return matches
 
 
@@ -4707,6 +4760,62 @@ def create_voiceprint_from_recording(payload: dict[str, Any], user: dict[str, An
     if total_duration < 5:
         raise HTTPException(status_code=400, detail="selected voiceprint samples must be at least 5 seconds in total")
 
+    # 幂等 guard：同一人、同一批样本段重复建档时返回已有档案，不再新建。
+    # candidate_sample_rows 是确定性的，两次调用挑出同一批段，之前因此每人建了两份。
+    if not profile_id:
+        cand_sig = tuple(sorted((recording_id, str(row["id"])) for row in rows))
+        with db() as conn:
+            for prow in conn.execute(
+                "select id from speaker_profiles where name = ? and owner_id = ? and scope = ? and active = 1",
+                (name, user["id"], requested_scope),
+            ).fetchall():
+                sig = tuple(sorted(
+                    (r[0], r[1])
+                    for r in conn.execute(
+                        "select recording_id, segment_id from speaker_samples where profile_id = ?",
+                        (prow["id"],),
+                    ).fetchall()
+                ))
+                if sig == cand_sig:
+                    reused_id = prow["id"]
+                    break
+            else:
+                reused_id = None
+        if reused_id:
+            with db() as conn:
+                updated_segments = 0
+                if update_current:
+                    cursor = conn.execute(
+                        """
+                        update transcript_segments
+                        set speaker_name = ?, voiceprint_id = ?
+                        where recording_id = ? and speaker = ?
+                        """,
+                        (name, reused_id, recording_id, speaker),
+                    )
+                    updated_segments = cursor.rowcount
+                    conn.execute("update recordings set updated_at = ? where id = ?", (now(), recording_id))
+                audit(
+                    conn,
+                    user,
+                    "voiceprint.create",
+                    f"{user['name']} 从录音《{rec['title']}》的 Speaker {speaker} 保存{name}声纹，样本 {len(rows)} 段（已有相同样本的档案，复用）。",
+                )
+                profile = rowdict(
+                    conn.execute(
+                        "select id,name,note,owner_id,team_id,scope,threshold,active,created_at from speaker_profiles where id = ?",
+                        (reused_id,),
+                    ).fetchone()
+                )
+            return {
+                "profile": normalize_profile(profile),
+                "sample_count": len(rows),
+                "sample_duration": total_duration,
+                "sample_duration_label": seconds_label(total_duration),
+                "updated_segments": updated_segments,
+                "reused_existing": True,
+            }
+
     final_profile_id = profile_id or str(uuid.uuid4())
     target = VOICEPRINTS / f"{final_profile_id}.wav"
     with tempfile.TemporaryDirectory(dir=TMP) as tmp:
@@ -4765,7 +4874,7 @@ def create_voiceprint_from_recording(payload: dict[str, Any], user: dict[str, An
             cursor = conn.execute(
                 """
                 update transcript_segments
-                set speaker_name = ?, voiceprint_id = ?, speaker_confidence = null
+                set speaker_name = ?, voiceprint_id = ?
                 where recording_id = ? and speaker = ?
                 """,
                 (name, final_profile_id, recording_id, speaker),
@@ -4811,7 +4920,7 @@ def patch_recording_speaker(recording_id: str, speaker: str, payload: dict[str, 
         cursor = conn.execute(
             """
             update transcript_segments
-            set speaker_name = ?, voiceprint_id = coalesce(?, voiceprint_id), speaker_confidence = null
+            set speaker_name = ?, voiceprint_id = coalesce(?, voiceprint_id)
             where recording_id = ? and speaker = ?
             """,
             (name, profile_id, recording_id, speaker),
