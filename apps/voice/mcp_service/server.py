@@ -50,6 +50,12 @@ class HotwordUpdate(BaseModel):
     active: bool | None = None
 
 
+class SpeakerReplacement(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    from_name: str = Field(min_length=1, max_length=50, description='钉钉听记里显示的说话人昵称，如“发言人2”，必须与显示完全一致')
+    to_name: str = Field(min_length=1, max_length=50, description='要改成的名字')
+
+
 class VoiceBackend:
     def __init__(self,base,key):self.base,self.key=base,key
 
@@ -196,6 +202,36 @@ def create_app(auth,backend):
     async def voice_retry_job(job_id:str)->dict:
         """从失败阶段重试指定任务，可能继续改名回写。需要 voice:manage；不会跳过人工标题冲突保护。"""
         return await call('retry',{'job_id':job_id})
+
+    @m.tool(annotations=manage)
+    async def voice_set_context(recording_id:str|None=None,source_uuid:str|None=None,context:str='')->dict:
+        """给录音设置背景上下文（客户、项目、参会人、材料要点），转写时并入热词。需要 voice:manage。recording_id 和 source_uuid 至少给一个：已有录音用 recording_id；还没导入的钉钉新录音用 source_uuid（钉钉 taskUuid），上下文会暂存，导入时自动带入。context 单次上限 8000 字。上下文只对之后开始的转写生效；已完成转写的录音要先重转写。"""
+        return await call('set_context',{'recording_id':recording_id,'source_uuid':source_uuid,'context':context})
+
+    @m.tool(annotations=manage)
+    async def voice_retranscribe(recording_id:str)->dict:
+        """对录音重新转写，用当前热词和上下文。需要 voice:manage。注意：重转写会清空已有逐字稿、纪要和情绪分析，纪要要在重转写完成后再写。返回 job_id，可用 voice_sync_status 跟踪。"""
+        return await call('retranscribe',{'recording_id':recording_id})
+
+    @m.tool(annotations=manage)
+    async def voice_set_summary(recording_id:str,content:str,model:str='muse',append:bool=False)->dict:
+        """把外部写好的纪要存为录音的当前纪要（写回录音服务）。需要 voice:manage。content 单次上限 8000 字；更长的纪要分段传入，后续段用 append=true 续写。只写服务内纪要，不动钉钉听记；要同步到钉钉再调 voice_push_summary。"""
+        return await call('set_summary',{'recording_id':recording_id,'content':content,'model':model,'append':append})
+
+    @m.tool(annotations=manage)
+    async def voice_push_summary(recording_id:str,speaker_replacements:list[SpeakerReplacement]|None=None)->dict:
+        """把录音服务里的当前纪要写回钉钉听记（全量覆盖），写完读回核验；可选同步说话人昵称。需要 voice:manage。调用前用户必须已确认纪要内容。不是钉钉同步的录音会报错；服务里没有纪要也会报错。"""
+        return await call('push_summary',{'recording_id':recording_id,'speaker_replacements':[r.model_dump() for r in (speaker_replacements or [])]})
+
+    @m.tool(annotations=manage)
+    async def voice_set_speaker_name(recording_id:str,speaker:str,name:str,voiceprint_id:str|None=None)->dict:
+        """给录音里某个说话人（如“2”）标注名字，改本录音全部相关段的 speaker_name。需要 voice:manage。voiceprint_id 可选，传了会同时绑定声纹。只改本录音，不建可复用的声纹；要建声纹用 voice_enroll_speaker。"""
+        return await call('set_speaker_name',{'recording_id':recording_id,'speaker':speaker,'name':name,'voiceprint_id':voiceprint_id})
+
+    @m.tool(annotations=manage)
+    async def voice_enroll_speaker(recording_id:str,speaker:str,name:str,segment_ids:list[str]|None=None,profile_id:str|None=None,note:str|None=None)->dict:
+        """从录音里给某个说话人建可复用的声纹（以后同一个人自动识别）。需要 voice:manage。segment_ids 不传时自动挑代表段（总时长至少 5 秒）；profile_id 不传新建声纹，传了是给已有声纹追加样本。默认同步改本录音各段的说话人名。"""
+        return await call('enroll_speaker',{'recording_id':recording_id,'speaker':speaker,'name':name,'segment_ids':segment_ids or [],'profile_id':profile_id,'note':note})
 
     def endpoint(fn):
         async def handle(req):

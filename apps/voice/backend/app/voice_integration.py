@@ -70,6 +70,9 @@ def ensure_schema():
         create table if not exists voice_title_history(
           id text primary key, recording_id text not null, old_title text not null,
           new_title text not null, origin text not null, created_at text not null);
+        create table if not exists pending_context(
+          source_uuid text primary key, context_text text not null, owner_id text not null,
+          created_at text not null, updated_at text not null);
         """)
         # 客户识别结果（2026-11-17 起）。旧版本代码不读这些列，新增列向下兼容。
         have={r[1] for r in c.execute('pragma table_info(recording_sources)')}
@@ -226,6 +229,34 @@ def source_update(sid, **updates):
             c.execute("update voice_jobs set recording_id=? where source_id=? and status!='done'",(updates['recording_id'],sid))
 
 
+def set_pending_context(source_uuid, context_text, user):
+    """Stage background context for a DingTalk note that has not been imported yet.
+
+    Muse sets this when it spots a new note; import_source picks it up and
+    writes it into recordings.context_text, so the first transcription already
+    hears the context terms. The row is consumed on import (see take helpers).
+    """
+    if not isinstance(source_uuid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', source_uuid):
+        raise HTTPException(400, '钉钉条目 ID 无效')
+    if not isinstance(context_text, str) or len(context_text.encode('utf-8')) > 28000:
+        raise HTTPException(400, '上下文过长（MCP 单次上限约 8000 字），请精简或分段')
+    with core().db() as c:
+        c.execute("insert into pending_context values(?,?,?,?,?) on conflict(source_uuid) do update set context_text=excluded.context_text, updated_at=excluded.updated_at",
+                  (source_uuid, context_text, user['id'], timestamp(), timestamp()))
+    return {'source_uuid': source_uuid, 'context_chars': len(context_text)}
+
+
+def peek_pending_context(source_uuid):
+    with core().db() as c:
+        row = c.execute('select context_text from pending_context where source_uuid=?', (source_uuid,)).fetchone()
+        return row['context_text'] if row else None
+
+
+def clear_pending_context(source_uuid):
+    with core().db() as c:
+        c.execute('delete from pending_context where source_uuid=?', (source_uuid,))
+
+
 def sha256(path):
     with Path(path).open('rb') as f:
         return hashlib.file_digest(f,'sha256').hexdigest()
@@ -256,12 +287,19 @@ def import_source(source, user):
     m=core(); source=get_source(source['id'])
     if source['recording_id']:return source['recording_id']
     path=Path(source['audio_path']);digest=source['audio_sha256']
+    # Muse may have staged background context for this note before import;
+    # it is applied here so the first transcription already hears it.
+    pending=peek_pending_context(source['source_uuid'])
     # File reuse is restricted to the same owner; never leak another user's data.
     with m.db() as c:
-        candidates=c.execute('select id,title,file_path from recordings where owner_id=?',(user['id'],)).fetchall()
+        candidates=c.execute('select id,title,file_path,context_text from recordings where owner_id=?',(user['id'],)).fetchall()
     for candidate in candidates:
         p=Path(candidate['file_path'])
         if p.is_file() and p.stat().st_size==path.stat().st_size and sha256(p)==digest:
+            if pending and not (candidate['context_text'] or '').strip():
+                with m.db() as c:
+                    c.execute('update recordings set context_text=?,updated_at=? where id=?',(pending,m.now(),candidate['id']))
+            clear_pending_context(source['source_uuid'])
             source_update(source['id'],recording_id=candidate['id'],local_original_title=candidate['title'],
                           title_locked=int(candidate['title']!=source['source_title']))
             return candidate['id']
@@ -276,13 +314,14 @@ def import_source(source, user):
     duration=m.probe_duration(target)
     with m.db() as c:
         c.execute('BEGIN IMMEDIATE')
-        c.execute('''insert or ignore into recordings(id,title,filename,file_path,meeting_type,tag,owner_id,team_id,duration,duration_label,asr_status,summary_status,created_at,updated_at)
-          values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-          (rid,source['source_title'],path.name,str(target),'内部会议',tag,user['id'],user.get('team_id'),duration,m.seconds_label(duration),'queued','pending',m.now(),m.now()))
+        c.execute('''insert or ignore into recordings(id,title,filename,file_path,meeting_type,tag,owner_id,team_id,duration,duration_label,asr_status,summary_status,context_text,created_at,updated_at)
+          values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+          (rid,source['source_title'],path.name,str(target),'内部会议',tag,user['id'],user.get('team_id'),duration,m.seconds_label(duration),'queued','pending',pending or '',m.now(),m.now()))
         c.execute('update recording_sources set recording_id=?,local_original_title=?,updated_at=? where id=?',
                   (rid,source['source_title'],timestamp(),source['id']))
         c.execute("update voice_jobs set recording_id=? where source_id=? and status!='done'",(rid,source['id']))
         m.audit(c,user,'mobile.import' if is_mobile else 'dingtalk.import',('导入手机上传：' if is_mobile else '导入钉钉听记：')+source['source_title'])
+    clear_pending_context(source['source_uuid'])
     return rid
 
 
@@ -658,6 +697,132 @@ def writeback(source,user):
         raise RuntimeError('钉钉标题读回不一致：'+sanitize_error(failure or '需要检查'))
     source_update(source['id'],remote_applied_title=actual)
     with core().db() as c:core().audit(c,user,'dingtalk.rename','已独立读回核验钉钉标题：'+actual)
+
+
+def dingtalk_summary_text(source_uuid):
+    """Read back the summary artifact from DingTalk (pure read)."""
+    result = dws('minutes', '+detail', '--id', source_uuid, '--artifacts', 'summary')
+    node = result.get('summary')
+    if isinstance(node, str):
+        return node
+    if isinstance(node, dict):
+        for key in ('content', 'text', 'summary', 'body', 'markdown'):
+            value = node.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+        nested = node.get('result')
+        if isinstance(nested, str) and nested.strip():
+            return nested
+        if isinstance(nested, dict):
+            for key in ('content', 'text', 'summary', 'body'):
+                value = nested.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value
+    return ''
+
+
+def push_dingtalk_summary(source, user, speaker_replacements=()):
+    """Push the recording service's current summary to DingTalk 听记.
+
+    Caller must already have the user's confirmation for the summary text.
+    Writes the full text (dws +summary is a full overwrite), then reads it
+    back and verifies. Optionally renames speakers in DingTalk afterwards.
+    """
+    m = core()
+    source = get_source(source['id'])
+    if not source or not source.get('source_uuid'):
+        raise HTTPException(400, '不是钉钉同步的录音，无法写回听记')
+    if source.get('profile') == mobile.PROFILE:
+        raise HTTPException(400, '手机上传的录音不回写钉钉')
+    with m.db() as c:
+        rec = m.can_access_recording(c, source['recording_id'], user)
+        row = c.execute(
+            "select content from summaries where recording_id = ? and is_current = 1 order by version desc limit 1",
+            (source['recording_id'],),
+        ).fetchone()
+    content = (row['content'] if row else '') or ''
+    if not content.strip():
+        raise HTTPException(409, '录音服务里没有可写回的纪要')
+    tmpdir = Path(m.TMP)
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    path = tmpdir / f"push-summary-{source['recording_id']}.md"
+    path.write_text(content, encoding='utf-8')
+    try:
+        try:
+            content_arg = '@' + str(path.relative_to(m.BASE))
+        except ValueError:
+            content_arg = '@' + str(path)
+        dws('minutes', '+summary', '--id', source['source_uuid'], '--content', content_arg, '--yes')
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    actual = dingtalk_summary_text(source['source_uuid'])
+    pushed = content.strip()
+    read_back = (actual or '').strip()
+    if read_back != pushed and pushed[:200] not in read_back and read_back[:200] not in pushed:
+        raise RuntimeError('钉钉纪要读回不一致，需要检查')
+    replaced = []
+    for item in speaker_replacements or []:
+        if not isinstance(item, dict):
+            raise HTTPException(400, '说话人替换项无效')
+        old = str(item.get('from') or item.get('from_name') or '').strip()
+        new = str(item.get('to') or item.get('to_name') or '').strip()
+        if not old or not new or old == new:
+            raise HTTPException(400, '说话人替换的 from/to 无效')
+        dws('minutes', '+speaker-replace', '--id', source['source_uuid'], '--from', old, '--to', new, '--yes')
+        replaced.append({'from': old, 'to': new})
+    with m.db() as c:
+        m.audit(c, user, 'dingtalk.summary', f"已写回钉钉听记纪要：{rec['title']}。")
+    return {'recording_id': source['recording_id'], 'source_uuid': source['source_uuid'],
+            'summary_chars': len(content), 'verified': True, 'speakers_replaced': replaced}
+
+
+def set_context_action(args, user):
+    """Write background context onto a recording and/or stage it for a
+    not-yet-imported DingTalk note (pending_context, applied at import)."""
+    m = core()
+    context = args.get('context')
+    if not isinstance(context, str):
+        raise HTTPException(400, 'context 应为字符串')
+    if len(context.encode('utf-8')) > 28000:
+        raise HTTPException(400, '上下文过长（MCP 单次上限约 8000 字），请精简或分段')
+    rid = str(args.get('recording_id') or '').strip()
+    source_uuid = str(args.get('source_uuid') or '').strip()
+    if not rid and not source_uuid:
+        raise HTTPException(400, 'recording_id 和 source_uuid 至少要给一个')
+    result = {'context_chars': len(context)}
+    notes = []
+    if rid:
+        with m.db() as c:
+            rec = m.can_access_recording(c, rid, user)
+            c.execute('update recordings set context_text=?,updated_at=? where id=?', (context, m.now(), rid))
+            m.audit(c, user, 'recording', f"设置录音上下文：{rec['title']}，{len(context)} 字。")
+        result['recording_id'] = rid
+        notes.append('上下文只对之后开始的转写生效；已完成转写的录音需重转写才会用到。')
+    if source_uuid:
+        result['pending'] = set_pending_context(source_uuid, context, user)
+        notes.append('上下文已暂存，导入时会自动带入录音；导入后对之后开始的转写生效。')
+    result['note'] = '；'.join(notes)
+    return result
+
+
+def set_summary_action(args, user):
+    """Store an externally produced summary as the recording's current summary."""
+    rid = str(args.get('recording_id') or '').strip()
+    if not rid:
+        raise HTTPException(400, 'recording_id 不能为空')
+    content = args.get('content')
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(400, '纪要内容不能为空')
+    if len(content.encode('utf-8')) > 28000:
+        raise HTTPException(400, '纪要过长（MCP 单次上限约 8000 字），请分段传入并用 append=true 续写')
+    return core().set_recording_summary(
+        rid, content, user,
+        model=str(args.get('model') or 'muse'),
+        append=bool(args.get('append', False)),
+    )
 
 
 def run_job(job):
@@ -1069,7 +1234,7 @@ def read_action(action,args,user):
             src=c.execute('''select source_uuid,source_url,source_title,generated_title,remote_applied_title,title_locked,
               customer_status,customer_name,customer_candidate,customer_evidence,customer_at from recording_sources where recording_id=?''',(rid,)).fetchone()
             history=[dict(r) for r in c.execute('select old_title,new_title,origin,created_at from voice_title_history where recording_id=? order by created_at desc',(rid,))]
-            return {'recording_id':rid,'title':rec['title'],'asr_status':rec['asr_status'],'summary_status':rec['summary_status'],'emotion_status':emotion_status(c,rid)[0],'source':dict(src) if src else None,'title_history':history}
+            return {'recording_id':rid,'title':rec['title'],'asr_status':rec['asr_status'],'summary_status':rec['summary_status'],'emotion_status':emotion_status(c,rid)[0],'context_text':rec.get('context_text'),'source':dict(src) if src else None,'title_history':history}
         if action=='emotion':
             current,row,job=emotion_status(c,rid)
             result={'recording_id':rid,'title':rec['title'],'status':current,'analysis':None,'job':job,
@@ -1166,7 +1331,7 @@ def install(app):
         if action=='update_hotwords':
             if 'voice:manage' not in p.get('scopes',[]):raise HTTPException(403,'更新热词需要 voice:manage 授权，请重新连接并授权管理权限')
             return update_hotwords(args,user)
-        if action in ('sync','retry','retitle'):
+        if action in ('sync','retry','retitle','retranscribe','set_context','set_summary','push_summary','set_speaker_name','enroll_speaker'):
             if 'voice:manage' not in p.get('scopes',[]):raise HTTPException(403,'需要管理授权')
             must_manage(user)
             if action=='sync':set_state('sync_requested',True);return {'status':'queued'}
@@ -1174,6 +1339,24 @@ def install(app):
                 ids=args.get('recording_ids') or []
                 if not isinstance(ids,list) or len(ids)>200 or any(not isinstance(i,str) for i in ids):raise HTTPException(400,'recording_ids 应为最多 200 个录音 ID')
                 return requeue_customer_titles(user,ids)
+            if action=='retranscribe':
+                rid=str(args.get('recording_id') or '').strip()
+                if not rid:raise HTTPException(400,'recording_id 不能为空')
+                job_id=enqueue(rid,user['id'],'transcribe_only')
+                return {'recording_id':rid,'job_id':job_id,'status':'queued','warning':'重转写会清空已有逐字稿、纪要和情绪分析；纪要要在重转写完成后再写'}
+            if action=='set_context':return set_context_action(args,user)
+            if action=='set_summary':return set_summary_action(args,user)
+            if action=='push_summary':
+                rid=str(args.get('recording_id') or '').strip()
+                if not rid:raise HTTPException(400,'recording_id 不能为空')
+                with core().db() as c:
+                    row=c.execute('select * from recording_sources where recording_id=?',(rid,)).fetchone()
+                if not row:raise HTTPException(400,'不是钉钉同步的录音，无法写回听记')
+                return push_dingtalk_summary(dict(row),user,args.get('speaker_replacements') or [])
+            if action=='set_speaker_name':
+                return core().patch_recording_speaker(str(args.get('recording_id') or ''),str(args.get('speaker') or ''),{'name':args.get('name'),'voiceprint_id':args.get('voiceprint_id')},user)
+            if action=='enroll_speaker':
+                return core().create_voiceprint_from_recording({k:args.get(k) for k in ('recording_id','speaker','name','segment_ids','profile_id','note','scope','team_id','threshold','update_current_recording') if args.get(k) is not None},user)
             return retry_job(args.get('job_id'),user)
         if 'voice:read' not in p.get('scopes',[]):raise HTTPException(403,'需要读取授权')
         return read_action(action,args,user)

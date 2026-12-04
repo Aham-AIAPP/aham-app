@@ -563,6 +563,7 @@ def ensure_schema() -> None:
         recording_cols = {row["name"] for row in conn.execute("pragma table_info(recordings)").fetchall()}
         recording_migrations = {
             "expected_speakers": "integer",
+            "context_text": "text",
         }
         for column, definition in recording_migrations.items():
             if column not in recording_cols:
@@ -1344,6 +1345,19 @@ def build_hotword_package(conn: sqlite3.Connection, rec: dict[str, Any], user: d
     overflow_rows = [row for row in ranked if row.get("id") not in selected_row_ids]
     add_rows(overflow_rows or dynamic_rows, limits["asr"], alias_limit=3)
 
+    # Muse-supplied background context: its terms ride as protected ASR terms
+    # so the next transcription hears them; they are versioned with the
+    # package like any other term.
+    ctx_used: list[str] = []
+    for term in context_terms(rec):
+        if term.lower() in selected_keys:
+            continue
+        if len(selected_terms) >= limits["asr"]:
+            break
+        selected_terms.append(term)
+        selected_keys.add(term.lower())
+        ctx_used.append(term)
+
     correction_terms = selected_terms[:]
     correction_keys = {term.lower() for term in correction_terms}
     replacement_map: dict[str, str] = {}
@@ -1382,6 +1396,7 @@ def build_hotword_package(conn: sqlite3.Connection, rec: dict[str, Any], user: d
         "correction_terms": correction_terms,
         "asr_terms_count": len(selected_terms),
         "correction_terms_count": len(correction_terms),
+        "context_terms_count": len(ctx_used),
         "protected_terms_count": sum(1 for row in selected_rows if int(row.get("protected") or 0)),
         "dynamic_terms_count": sum(1 for row in selected_rows if not int(row.get("protected") or 0)),
         "source_summary": source_counts,
@@ -1715,6 +1730,29 @@ def valid_asr_hotword(text: str) -> bool:
     return True
 
 
+def context_terms(rec: dict[str, Any]) -> list[str]:
+    """Extract short speakable terms from a recording's context text.
+
+    Context is free-form background (customer, project, materials) supplied
+    by Muse before transcription. Only terms that pass the ASR hotword
+    rules are kept; short codes and org full names are dropped (they are
+    already covered by the hotword table when relevant).
+    """
+    text = str(rec.get("context_text") or "")
+    if not text:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[^\w\u4e00-\u9fff]+", text):
+        token = token.strip()
+        if not token or token.lower() in seen:
+            continue
+        seen.add(token.lower())
+        if valid_asr_hotword(token):
+            terms.append(token)
+    return terms
+
+
 def hotword_prompt(conn: sqlite3.Connection) -> str:
     limit = hotword_limits()["asr"]
     rows = conn.execute(
@@ -2006,6 +2044,7 @@ def transcribe_recording(recording_id: str, user: dict[str, Any], segment_second
         rec = can_access_recording(conn, recording_id, user)
         task_id = create_task(conn, recording_id, rec["title"], "VAD+说话人分离转写")
         conn.execute("update recordings set asr_status = ?, updated_at = ? where id = ?", ("running", now(), recording_id))
+        # 注意：重转写会清空已有逐字稿、纪要（含外部写入的）和情绪分析；纪要必须在重转写完成后再写。
         conn.execute("delete from transcript_segments where recording_id = ?", (recording_id,))
         conn.execute("delete from summaries where recording_id = ?", (recording_id,))
         conn.execute("delete from emotion_analyses where recording_id = ?", (recording_id,))
@@ -2475,6 +2514,43 @@ async def summarize_recording(recording_id: str, user: dict[str, Any]) -> dict[s
             update_task(conn, task_id, "failed", 100, str(exc))
             audit(conn, user, "summary", f"DeepSeek 调用失败：{rec['title']}。")
         raise HTTPException(status_code=500, detail=f"summary generation failed: {exc}") from exc
+
+
+def set_recording_summary(recording_id: str, content: str, user: dict[str, Any], model: str = "muse", append: bool = False) -> dict[str, Any]:
+    """Store an externally produced summary (e.g. written by Muse) as the
+    current summary. Appending concatenates onto the current content, so a
+    long summary can be written in parts. A retranscribe wipes summaries,
+    so call this after any retranscribe.
+    """
+    content = content or ""
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="纪要内容不能为空")
+    if len(content.encode("utf-8")) > 100000:
+        raise HTTPException(status_code=400, detail="纪要内容过长（上限 100KB）")
+    with db() as conn:
+        rec = can_access_recording(conn, recording_id, user)
+        if rec["asr_status"] != "done":
+            raise HTTPException(status_code=409, detail="transcript is not ready")
+        if append:
+            row = conn.execute(
+                "select content from summaries where recording_id = ? and is_current = 1 order by version desc limit 1",
+                (recording_id,),
+            ).fetchone()
+            if row and row["content"]:
+                content = row["content"] + content
+        version = next_summary_version(conn, recording_id)
+        summary_id = str(uuid.uuid4())
+        conn.execute("update summaries set is_current = 0 where recording_id = ?", (recording_id,))
+        conn.execute(
+            """
+            insert into summaries(id,recording_id,content,model,created_at,version,instruction,base_summary_id,is_current)
+            values(?,?,?,?,?,?,?,?,?)
+            """,
+            (summary_id, recording_id, content, model, now(), version, None, None, 1),
+        )
+        conn.execute("update recordings set summary_status = ?, updated_at = ? where id = ?", ("done", now(), recording_id))
+        audit(conn, user, "summary", f"写入外部纪要：{rec['title']}，模型 {model}，版本 {version}。")
+    return {"recording_id": recording_id, "model": model, "summary_id": summary_id, "version": version, "chars": len(content)}
 
 
 def summary_payload(rec: dict[str, Any], summary: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -3837,18 +3913,19 @@ def upload_recording(
     tag: str = Form(""),
     auto_process: bool = Form(True),
     expected_speakers: int | None = Form(None),
+    context_text: str = Form(""),
     user: dict[str, Any] = Depends(current_user),
 ) -> dict[str, Any]:
     return create_recording(
         background_tasks, file, title, meeting_type, tag, auto_process,
-        expected_speakers, user,
+        expected_speakers, context_text, user,
     )
 
 
 def create_recording(
     background_tasks: BackgroundTasks, file: UploadFile, title: str,
     meeting_type: str, tag: str, auto_process: bool,
-    expected_speakers: int | None, user: dict[str, Any],
+    expected_speakers: int | None, context_text: str, user: dict[str, Any],
 ) -> dict[str, Any]:
     """Shared recording business service. Caller must authenticate its principal."""
     if user["role"] == "admin":
@@ -3888,8 +3965,8 @@ def create_recording(
         with db() as conn:
             conn.execute(
                 """
-                insert into recordings(id,title,filename,file_path,meeting_type,tag,owner_id,team_id,duration,duration_label,asr_status,summary_status,expected_speakers,created_at,updated_at)
-                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                insert into recordings(id,title,filename,file_path,meeting_type,tag,owner_id,team_id,duration,duration_label,asr_status,summary_status,expected_speakers,context_text,created_at,updated_at)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rec_id,
@@ -3905,6 +3982,7 @@ def create_recording(
                     "queued" if auto_process else "pending",
                     "pending",
                     (expected_speakers if (expected_speakers and 2 <= expected_speakers <= 50) else None),
+                    context_text or "",
                     now(),
                     now(),
                 ),
@@ -4066,6 +4144,38 @@ def recording_audio(recording_id: str, user: dict[str, Any] = Depends(current_us
 def transcribe_api(recording_id: str, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     job_id=voice_integration.enqueue(recording_id,user['id'],'transcribe_only')
     return {'recording_id':recording_id,'job_id':job_id,'status':'queued'}
+
+
+@app.post("/api/recordings/{recording_id}/summary")
+def set_summary_api(recording_id: str, payload: dict[str, Any], user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    return set_recording_summary(
+        recording_id,
+        str(payload.get("content") or ""),
+        user,
+        model=str(payload.get("model") or "muse"),
+        append=bool(payload.get("append", False)),
+    )
+
+
+@app.patch("/api/recordings/{recording_id}/context")
+def set_context_api(recording_id: str, payload: dict[str, Any], user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    context = payload.get("context")
+    if context is None:
+        raise HTTPException(status_code=400, detail="context 不能为空")
+    if not isinstance(context, str):
+        raise HTTPException(status_code=400, detail="context 应为字符串")
+    if len(context.encode("utf-8")) > 100000:
+        raise HTTPException(status_code=400, detail="上下文过长（上限 100KB）")
+    with db() as conn:
+        rec = can_access_recording(conn, recording_id, user)
+        conn.execute("update recordings set context_text = ?, updated_at = ? where id = ?", (context, now(), recording_id))
+        audit(conn, user, "recording", f"设置录音上下文：{rec['title']}，{len(context)} 字。")
+    return {
+        "recording_id": recording_id,
+        "context_chars": len(context),
+        "context_preview": context[:200],
+        "note": "上下文只对之后开始的转写生效；已完成转写的录音需重转写才会用到。",
+    }
 
 
 @app.post("/api/recordings/{recording_id}/summarize")
