@@ -6,10 +6,10 @@ Deployment: 2026-10-21. This extension preserves the existing Voice SQLite data 
 
 - API: `com.newvoice.backend`, port 8000; existing Voice session authentication.
 - Frontend: `com.newvoice.frontend`, port 5173; `/app/integrations` manages sync and personal OAuth grants.
-- Durable worker: `com.aham.voice-worker`, `python -m backend.app.voice_worker` in the ASR environment. A filesystem lock ensures one worker; SQLite commits each stage. Scheduler scans every 600 seconds independently of ASR.
-- OAuth MCP: `com.aham.voice-mcp`, `python -m mcp_service.server` in an isolated venv using `mcp_service/requirements.txt`. Loopback port 8770.
-- Tunnel: `com.aham.voice-public-tunnel`, restricted reverse SSH from the cloud server loopback 18769 to Mac loopback 8770.
-- nginx serves `https://voice.example.com/voice/mcp` and its OAuth discovery paths, without exposing the Voice API or file tree.
+- Durable worker: `com.orchisky.voice-worker`, `python -m backend.app.voice_worker` in the ASR environment. A filesystem lock ensures one worker; SQLite commits each stage. Scheduler scans every 600 seconds independently of ASR.
+- OAuth MCP: `com.orchisky.voice-mcp`, `python -m mcp_service.server` in an isolated venv using `mcp_service/requirements.txt`. Loopback port 8770.
+- Tunnel: `com.orchisky.voice-public-tunnel`, restricted reverse SSH from Tencent loopback 18769 to Mac loopback 8770.
+- nginx serves `https://ai.orchisky.cn/voice/mcp` and its OAuth discovery paths, without exposing the Voice API or file tree.
 
 ## Configuration and state
 
@@ -29,7 +29,7 @@ Disabling scheduled sync stops new scans, not existing queued work. Automatic na
 
 ## MCP connection
 
-URL: `https://voice.example.com/voice/mcp` (replace `voice.example.com` with your own domain; it must match `public_issuer`)
+URL: `https://ai.orchisky.cn/voice/mcp`
 Transport: Streamable HTTP. Authentication: OAuth 2.0 authorization code with PKCE S256. Dynamic registration is supported; no static client secret is needed. Required resource is the exact MCP URL. Default scope `voice:read`; optional `voice:manage` allows personal hotword updates for the authenticated user, and explicit sync/retry for the configured DingTalk owner only.
 
 ChatGPT: Plugins → plus → Add custom MCP server → name and URL → OAuth → review and create as a plugin → connect using the local Voice username/password. In a new chat, select the plugin with @.
@@ -37,18 +37,18 @@ ChatGPT: Plugins → plus → Add custom MCP server → name and URL → OAuth �
 Codex CLI (verified installed flags):
 
 ```sh
-codex mcp add aham-voice --url https://voice.example.com/voice/mcp --oauth-resource https://voice.example.com/voice/mcp --oauth-client-registration dcr
+codex mcp add orchisky-voice --url https://ai.orchisky.cn/voice/mcp --oauth-resource https://ai.orchisky.cn/voice/mcp --oauth-client-registration dcr
 ```
 
 Follow the login prompt. If sign-in did not start:
 
 ```sh
-codex mcp login aham-voice --oauth-client-registration dcr --scopes voice:read
+codex mcp login orchisky-voice --oauth-client-registration dcr --scopes voice:read
 ```
 
 For optional management tools, reauthorize with `--scopes voice:read,voice:manage`. Revoke individual grants on the local integration page. Access tokens last up to one hour; refresh credentials rotate and expire after 30 days. Refresh reuse revokes the grant.
 
-Tools: voice_connection_status, voice_list_recordings, voice_search, voice_get_transcript, voice_get_summary, voice_recording_detail, voice_sync_status, voice_sync_now, voice_retry_job, voice_list_hotwords, voice_update_hotwords. Transcript tools paginate up to 100 segments and return next_offset. Date filters use source recording time when available.
+Tools: voice_connection_status, voice_list_recordings, voice_search, voice_get_transcript, voice_get_summary, voice_get_emotion_analysis, voice_recording_detail, voice_sync_status, voice_sync_now, voice_retry_job, voice_list_hotwords, voice_update_hotwords. Transcript tools paginate up to 100 segments and return next_offset. Date filters use source recording time when available.
 
 ## Verification and recovery
 
@@ -63,7 +63,7 @@ npm run build --prefix frontend-src
 
 Run pipeline tests in the ASR environment and OAuth tests in the MCP environment with pytest installed. Tests use temporary databases and synthetic users. Public acceptance additionally exercised real HTTPS, OAuth login, initialization, tool discovery, authorized reads, cross-user denial, read-scope denial and revocation using an ephemeral test account, removed afterward.
 
-Pilot: 54m21s, 407 segments, 18,658 transcript characters and a 9,898-character current summary; local title `2026-10-20｜示例会议主题`, DingTalk title `示例会议主题` (the real meeting title is omitted). Original 57 recordings, 22,504 segments and 57 summaries matched the pre-change SQLite backup row-for-row; original audio files exist.
+Pilot: 54m21s, 407 segments, 18,658 transcript characters and a 9,898-character current summary; local title `2026-10-20｜产品化边界与金蝶接入认证及定价交付口径讨论`, DingTalk title `产品化边界与金蝶接入认证及定价交付口径讨论`. Original 57 recordings, 22,504 segments and 57 summaries matched the pre-change SQLite backup row-for-row; original audio files exist.
 
 Backup: `repair-backups/voice-integration-20261021-101632` inside the data home. Never restore this old database over new recordings. To roll back runtime, first stop worker/MCP/tunnel, preserve the current database, and repoint backend/frontend WorkingDirectory to the prior release. Additive integration tables may remain. The previous API's background queue is not a substitute for the durable worker.
 
@@ -85,10 +85,23 @@ In Claude custom connector setup, use the same URL, OAuth sign-in and **Register
 Example tool arguments:
 
 ```json
-{"entries":[{"word":"金蝶","aliases":["金碟"],"weight":9},{"word":"示例客户","kind":"客户简称","weight":10}]}
+{"entries":[{"word":"金蝶","aliases":["金碟"],"weight":9},{"word":"兰之天","kind":"客户简称","weight":10}]}
 ```
 
 These changes feed subsequent local transcription jobs; they do not reprocess historical transcripts or update DingTalk ASR vocabulary. Existing ASR filtering still applies (normally 2–8 characters and no formal company-name suffixes); returned `asr_eligible_terms` shows qualifying candidates. Personal product/system terms remain disabled across service restarts when explicitly disabled.
+
+## 自动情绪分析（2026-10-29 更新）
+
+转写和纪要都完成后，worker 自动运行现有的对话情绪分析（`generate_emotion_analysis`：emotion2vec 逐段声学情绪 + 大模型语义分析），结果写入原有的 `emotion_analyses` 表，网页上的情绪分析页面和 Markdown 导出不变。
+
+- 触发方式：worker 的调度线程每 60 秒检查一次，把满足条件的录音排成 `emotion_only` 任务：转写 done、纪要 done、逐字稿非空、尚无情绪分析、该录音没有进行中的任务（等钉钉命名/回写跑完）、网页上没有正在跑的手动情绪分析。手动上传、钉钉同步、重新处理的录音都会覆盖。
+- 起点：`voice_state.auto_emotion_since`，worker 首次启动时记为当时时间。只处理之后生成纪要的录音，历史录音不会自动补跑。要补跑历史录音，把它改早即可，例如 `'1970-01-01 00:00:00'`（每轮最多排 20 条，按纪要时间先后处理）。
+- 开关：`voice_state.auto_emotion`（默认开）。可通过 `PATCH /api/integrations/dingtalk {"auto_emotion": false}` 关闭，网页暂无对应开关。
+- 失败：间隔 1、2 分钟重试，共 3 次，之后标记 failed，不会进入 blocked/conflict 长期占住该录音的任务位。同一份纪要失败后不会自动重排；手动重试任务，或重新生成纪要后会再排。
+- 让位：情绪任务还在排队时，如果录音被重新处理，排队中的情绪任务会被标记 failed 并让位，新纪要完成后自动重新排队。
+- 去重：任务开始时如果已有情绪分析（例如网页上已手动生成过），直接跳过，不重复调用模型。
+
+MCP `voice_get_emotion_analysis(recording_id, include_segments=false, limit, offset)`（voice:read，只读，不触发生成）：返回 `status`（done/queued/running/failed/not_started）、`analysis`（content Markdown、per_speaker、model、version、created_at、segment_count）、失败时的 `job.error`。`include_segments=true` 时分页返回逐段声学情绪。`voice_list_recordings`/`voice_search` 结果新增 `has_emotion_analysis`，`voice_recording_detail` 新增 `emotion_status`。已授权的客户端不需要重新授权，但要重新连接刷新工具列表。
 
 ## Browser consent redirect correction
 

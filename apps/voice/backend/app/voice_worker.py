@@ -37,17 +37,39 @@ def claim():
 def fail(job,exc):
     with m.db() as c:live=dict(c.execute('select * from voice_jobs where id=?',(job['id'],)).fetchone())
     count=live['attempt']+1;message=v.sanitize_error(exc)
-    if isinstance(exc,v.TitleConflict):status='conflict'
+    # 情绪分析是附加产物：有限次重试后标记失败，不进入 blocked/conflict，免得长期占住该录音的任务位。
+    if live['stage']==v.EMOTION_STAGE:status='retry' if count<3 else 'failed'
+    elif isinstance(exc,v.TitleConflict):status='conflict'
     elif any(s in message.lower() for s in ['unauthorized','token expired','未登录','授权过期','invalid_grant']):status='blocked'
     else:status='retry' if count<4 else 'failed'
     v.update_job(job['id'],status=status,attempt=count,error=message,available_at=time.time()+min(3600,60*2**(count-1)))
+    if status=='failed':
+        try:v.mobile.report_failure(live,message)  # 手机上传的录音最终失败时告诉网关，App 显示失败并可重试
+        except Exception as exc:log.error('Mobile failure report %s: %s',job['id'],v.sanitize_error(exc))
     log.error('Job %s stage=%s status=%s: %s',job['id'],live['stage'],status,message)
+    v.notify_failure(live,status,message)  # 只对失败、暂停、标题冲突发；还在重试的不发
+
+
+EMOTION_SCAN_SECONDS=60
 
 
 def scheduler(stop):
+    next_emotion_scan=0
     while not stop.wait(5):
+        if time.time()>=next_emotion_scan:
+            next_emotion_scan=time.time()+EMOTION_SCAN_SECONDS
+            try:
+                added=v.enqueue_auto_emotion()
+                if added:log.warning('Auto emotion queued for %d recording(s)',len(added))
+            except Exception:log.exception('Auto emotion scan failure')
         try:
             v.set_state('worker_heartbeat',{'at':v.timestamp(),'epoch':time.time(),'pid':os.getpid()})
+            if v.mobile.enabled() and time.time()-v.state('mobile_last_scan_attempt',0)>=60:
+                v.set_state('mobile_last_scan_attempt',time.time())
+                try:v.mobile.scan()
+                except Exception as exc:
+                    v.set_state('mobile_last_error',{'at':v.timestamp(),'error':v.sanitize_error(exc)})
+                    log.error('Mobile scan failed: %s',v.sanitize_error(exc))
             due=time.time()-v.state('last_scan_attempt',0)>=600
             if v.state('pilot_passed') and (v.state('sync_requested',False) or (v.state('sync_enabled',False) and due)):
                 v.set_state('sync_requested',False)
@@ -65,6 +87,8 @@ def main():
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:raise SystemExit('Another voice worker already owns the queue')
     m.ensure_schema();v.ensure_schema();recover()
+    v.auto_emotion_since()  # 首次启动时记下起点，之前的历史录音不自动补跑
+    v.notify_since()  # 同上：企业微信通知只发给这之后新建的录音
     stop=threading.Event()
     threading.Thread(target=scheduler,args=(stop,),daemon=True,name='voice-scheduler').start()
     while True:

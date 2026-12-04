@@ -107,14 +107,18 @@ def save_user_config(updates: dict[str, Any]) -> dict[str, Any]:
     data.update(updates)
     BASE.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
+    # 配置里有 API Key：临时文件只允许本用户读写，替换后 config.json 保持 0600。
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.chmod(tmp, 0o600)  # 残留的旧临时文件不会被 os.open 改权限，这里补一次
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
     tmp.replace(CONFIG_PATH)
     return data
 
 
 DEFAULT_LLM_API_BASE = "https://api.deepseek.com"
-DEFAULT_LLM_MODEL = "deepseek-v4-flash"
+# deepseek-v4-flash 已是旧名称（DeepSeek 转发到 V4.1-Flash），改用当前名称。
+DEFAULT_LLM_MODEL = "deepseek-flash"
 
 
 def get_llm_config() -> tuple[str, str, str]:
@@ -254,32 +258,8 @@ def parse_local_time(value: str | None) -> datetime | None:
         return None
 
 
-INITIAL_PASSWORD_ENV = "NEWVOICE_INITIAL_PASSWORD"
-
-
-def configured_initial_password() -> str | None:
-    """返回部署时设置的初始密码；没有设置或为空时返回 None。代码里不再写默认值。"""
-    return os.environ.get(INITIAL_PASSWORD_ENV) or None
-
-
 def initial_password() -> str:
-    """新建、导入和重置用户时使用的初始密码；部署没有设置时拒绝操作。"""
-    value = configured_initial_password()
-    if value is None:
-        raise HTTPException(status_code=500, detail=f"服务端没有设置 {INITIAL_PASSWORD_ENV}，不能设置初始密码。")
-    return value
-
-
-def bootstrap_password() -> str:
-    """启动时补齐空密码和创建 administrator 用的密码。
-
-    没有设置初始密码时用随机值，服务照常启动；这些账号要由管理员在设置初始密码后重置。
-    """
-    value = configured_initial_password()
-    if value is None:
-        print(f"警告：没有设置 {INITIAL_PASSWORD_ENV}，空密码账号和新建的 administrator 使用随机密码。", file=sys.stderr)
-        return secrets.token_urlsafe(24)
-    return value
+    return os.environ.get("NEWVOICE_INITIAL_PASSWORD", "orchisky888888")
 
 
 def hash_password(password: str) -> str:
@@ -713,8 +693,7 @@ def ensure_schema() -> None:
             conn.execute("alter table speaker_profiles add column note text")
         # 演示团队 / 演示用户（销售一组·项目调研组 / 陈思源·林伟·韩雪·赵敏）的播种已移除——
         # 本部署只保留真实用户。仅保留下方的 administrator 引导账号。
-        startup_password = bootstrap_password()
-        default_hash = hash_password(startup_password)
+        default_hash = hash_password(initial_password())
         timestamp = now()
         conn.execute(
             """
@@ -753,7 +732,7 @@ def ensure_schema() -> None:
                     "active",
                     "local",
                     None,
-                    hash_password(startup_password),
+                    hash_password(initial_password()),
                     1,
                     0,
                     timestamp,
@@ -774,6 +753,7 @@ def ensure_schema() -> None:
                 values(?,?,?,?,?,?,?,?,?)
                 """,
                 [
+                    (str(uuid.uuid4()), "name", "李成豹", "manager", "[]", 1, 10, timestamp, timestamp),
                     (str(uuid.uuid4()), "local_username", "administrator", "admin", "[]", 1, 1, timestamp, timestamp),
                 ],
             )
@@ -2054,11 +2034,14 @@ def transcribe_recording(recording_id: str, user: dict[str, Any], segment_second
             generate_kwargs["preset_spk_num"] = int(expected_spk)
         with _asr_lock:
             result = model.generate(**generate_kwargs)
-        if not result:
-            raise RuntimeError("ASR returned empty result")
-        sentence_info = result[0].get("sentence_info") or []
+        sentence_info = (result[0].get("sentence_info") or []) if result else []
         if not sentence_info:
-            raise RuntimeError("ASR did not return sentence_info with speaker labels")
+            # 没有识别到说话（静音、太短或只有噪声）：按正常完成处理，纪要阶段写「无有效语音」，不再重试。
+            with db() as conn:
+                conn.execute("update recordings set asr_status = ?, updated_at = ? where id = ?", ("done", now(), recording_id))
+                update_task(conn, task_id, "done", 100)
+                audit(conn, user, "recording", f"录音里没有识别到说话内容：{rec['title']}。")
+            return {"recording_id": recording_id, "segments": 0, "speakers": 0, "no_speech": True}
         with db() as conn:
             update_task(conn, task_id, "running", 82)
         speaker_matches = match_speaker_profiles(rec, sentence_info)
@@ -2435,6 +2418,9 @@ def next_summary_version(conn: sqlite3.Connection, recording_id: str) -> int:
     return int(current or 0) + 1
 
 
+NO_SPEECH_SUMMARY = "## 无有效语音\n\n这段录音里没有识别到说话内容，可能是静音、录音太短或只有环境声。"
+
+
 async def summarize_recording(recording_id: str, user: dict[str, Any]) -> dict[str, Any]:
     with db() as conn:
         rec = can_access_recording(conn, recording_id, user)
@@ -2442,7 +2428,20 @@ async def summarize_recording(recording_id: str, user: dict[str, Any]) -> dict[s
             raise HTTPException(status_code=409, detail="transcript is not ready")
         text = transcript_text(conn, recording_id)
         if not text.strip():
-            raise HTTPException(status_code=409, detail="transcript is empty")
+            # 无有效语音：直接写一份说明性纪要，不调用大模型。
+            conn.execute("update summaries set is_current = 0 where recording_id = ?", (recording_id,))
+            summary_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                insert into summaries(id,recording_id,content,model,created_at,version,instruction,base_summary_id,is_current)
+                values(?,?,?,?,?,?,?,?,?)
+                """,
+                (summary_id, recording_id, NO_SPEECH_SUMMARY, "none", now(), next_summary_version(conn, recording_id), None, None, 1),
+            )
+            conn.execute("update recordings set summary_status = ?, updated_at = ? where id = ?", ("done", now(), recording_id))
+            audit(conn, user, "summary", f"无有效语音，未调用大模型：{rec['title']}。")
+            conn.commit()
+            return {"recording_id": recording_id, "model": "none", "summary_id": summary_id, "no_speech": True}
         task_id = create_task(conn, recording_id, rec["title"], "云端纪要")
         conn.execute("update recordings set summary_status = ?, updated_at = ? where id = ?", ("running", now(), recording_id))
         version = next_summary_version(conn, recording_id)
@@ -3010,6 +3009,41 @@ def startup() -> None:
     _start_cleanup_loop()
 
 
+
+def authenticate_user(conn: sqlite3.Connection, username: str, password: str) -> dict[str, Any]:
+    """校验账号密码，锁定规则与网页登录一致；手机端登录（经上传网关）使用。"""
+    user = rowdict(
+        conn.execute(
+            """
+            select * from users
+            where lower(coalesce(username, id)) = lower(?)
+               or lower(id) = lower(?)
+               or lower(coalesce(email, '')) = lower(?)
+               or coalesce(mobile, '') = ?
+               or lower(coalesce(wecom_userid, '')) = lower(?)
+            limit 1
+            """,
+            (username, username, username, username, username),
+        ).fetchone()
+    )
+    if not user:
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    if user.get("status") != "active":
+        raise HTTPException(status_code=403, detail="账号已停用")
+    if user.get("locked_until") and user["locked_until"] > now():
+        raise HTTPException(status_code=423, detail=f"账号已锁定到 {user['locked_until']}")
+    if not verify_password(password, user.get("password_hash")):
+        failed = int(user.get("failed_login_count") or 0) + 1
+        locked_until = (datetime.now() + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S") if failed >= 5 else None
+        conn.execute(
+            "update users set failed_login_count = ?, locked_until = ?, updated_at = ? where id = ?",
+            (failed, locked_until, now(), user["id"]),
+        )
+        conn.commit()
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    return user
+
+
 @app.post("/api/auth/login")
 def login(payload: dict[str, str]) -> dict[str, Any]:
     username = (payload.get("username") or payload.get("user_id") or "").strip()
@@ -3092,7 +3126,7 @@ def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 大模型（LLM）配置端点 —— 对齐 aham-voice 开源版。
 # 配置是全局单份(存 config.json),读取对登录用户开放;写入/测试限管理员
-# (多用户版语义,不同于单机版的全放行)。
+# (orchisky 多用户语义,不同于 aham 单用户的全放行)。
 # ---------------------------------------------------------------------------
 def _settings_view() -> dict[str, Any]:
     api_key, base, model = get_llm_config()
@@ -3776,12 +3810,18 @@ def recordings(
 ) -> list[dict[str, Any]]:
     where, args = recording_filter_where(user, scope, q, meeting_type)
     with db() as conn:
+        # 录音库按录音时间排序：钉钉同步的录音取钉钉里的录制开始时间，网页上传的取上传时间。
+        # 改标题、重新生成纪要只会更新 updated_at，不再打乱列表顺序。
         rows = conn.execute(
             f"""
-            select recordings.* from recordings
+            select recordings.*,
+              coalesce((select datetime(s.source_start/1000,'unixepoch','+8 hours') from recording_sources s
+                        where s.recording_id = recordings.id and s.source_start is not null limit 1),
+                       recordings.created_at) as recorded_at
+            from recordings
             left join users on users.id = recordings.owner_id
             where {where}
-            order by recordings.updated_at desc
+            order by recorded_at desc, recordings.created_at desc, recordings.id
             """,
             args,
         ).fetchall()

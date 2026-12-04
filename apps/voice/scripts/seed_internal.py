@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Aham Voice 用户与热词种子导入（幂等）。
+Orchisky Voice 内部版种子导入（幂等）。
 
-把种子文件里的**用户名**与**热词库**导入本机 sqlite，用于换机或团队部署。
+把种子文件里的**真实用户名**与**热词库**导入本机 sqlite。
 
-真实种子含成员姓名与客户热词，**不入库**；结构模板见 scripts/internal_seed.example.json。
+种子含员工名与客户热词，**不入库**；结构模板见 scripts/internal_seed.example.json。
 查找顺序：--seed <路径> → $INTERNAL_SEED_PATH → $RECORDING_AI_HOME/internal_seed.json。
-- 不含任何密钥/密码：用户密码统一用 NEWVOICE_INITIAL_PASSWORD（必须设置，
-  未设置时脚本退出），must_change_password=1（首次登录强制改）；邮箱按 <username>@<域名> 合成，域名见下方插入用户处。
+- 不含任何密钥/密码：用户密码统一用 NEWVOICE_INITIAL_PASSWORD（默认 orchisky888888），
+  must_change_password=1（首次登录强制改）；邮箱按 <username>@orchisky.cn 合成。
 - 幂等：用户按 username、热词按 (word, owner) 去重，已存在则跳过；可反复运行。
 
 用法：
@@ -28,44 +28,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_env_file(path: Path) -> None:
-    """读 Voice 目录的 .env，只补进当前环境里还没有的变量。
-
-    不依赖 python-dotenv，系统自带的 python3 也能跑。只认 KEY=VALUE 行，
-    可带 export 前缀和成对引号；空行和 # 开头的行跳过。
-    """
-    if not path.is_file():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[len("export "):].lstrip()
-        key, value = line.split("=", 1)
-        key, value = key.strip(), value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        if key:
-            os.environ.setdefault(key, value)
-
-
-# 与后端相同：先读 .env.local，再读 .env；已在环境里的变量不覆盖。
-load_env_file(ROOT / ".env.local")
-load_env_file(ROOT / ".env")
-
 BASE = Path(os.environ.get("RECORDING_AI_HOME", Path.home() / ".cache" / "recording-ai"))
-# 导入用户的邮箱按 <username>@<域名> 合成，部署方在 .env 里设成自己的域名。
-EMAIL_DOMAIN = os.environ.get("VOICE_SEED_EMAIL_DOMAIN", "example.com")
 DB_PATH = BASE / "app-data" / "newvoice.sqlite3"
 DRY = "--dry-run" in sys.argv
 
 
 def seed_path() -> Path:
-    # 真实种子含成员姓名与客户热词，不入版本库；默认放数据目录，与 sqlite / 录音同处。
+    # 真实种子含员工名与客户热词，不入版本库；默认放数据目录，与 sqlite / 录音同处。
     if "--seed" in sys.argv:
         i = sys.argv.index("--seed") + 1
         if i >= len(sys.argv):
@@ -79,11 +48,7 @@ def seed_path() -> Path:
 
 
 def initial_password() -> str:
-    value = os.environ.get("NEWVOICE_INITIAL_PASSWORD")
-    if not value:
-        print("✗ 没有设置 NEWVOICE_INITIAL_PASSWORD。导入用户前先在 .env 里设置初始密码。")
-        raise SystemExit(2)
-    return value
+    return os.environ.get("NEWVOICE_INITIAL_PASSWORD", "orchisky888888")
 
 
 def hash_password(password: str) -> str:
@@ -106,7 +71,7 @@ def main() -> int:
     if not src.exists():
         print(
             f"✗ 找不到种子文件：{src}\n"
-            "  真实种子（成员姓名 / 客户热词）不入版本库，请放到上述路径，或用 --seed <路径> 指定。\n"
+            "  真实种子（员工名 / 客户热词）不入版本库，请放到上述路径，或用 --seed <路径> 指定。\n"
             "  结构模板见 scripts/internal_seed.example.json。"
         )
         return 1
@@ -134,7 +99,7 @@ def main() -> int:
                  password_hash,must_change_password,failed_login_count,last_active_at,last_login_at,created_at,updated_at)
                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                f"local-{username}", username, u["name"], f"{username}@{EMAIL_DOMAIN}", None,
+                f"local-{username}", username, u["name"], f"{username}@orchisky.cn", None,
                 u.get("dept") or "销售部", u["role"], u.get("team_id"),
                 json.dumps(u.get("managed_team_ids", []), ensure_ascii=False),
                 "active", "local", None,
@@ -181,7 +146,7 @@ def main() -> int:
     tag = "[dry-run] " if DRY else ""
     print(f"{tag}用户：新增 {u_added}，跳过(已存在) {u_skip}")
     print(f"{tag}热词：新增 {h_added}，跳过(已存在) {h_skip}")
-    print(f"{tag}完成。密码=NEWVOICE_INITIAL_PASSWORD，首登强制改。")
+    print(f"{tag}完成。密码=NEWVOICE_INITIAL_PASSWORD（默认 orchisky888888），首登强制改。")
     return 0
 
 

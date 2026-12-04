@@ -1,1 +1,1 @@
-"""Authenticated Aham Voice remote MCP service."""
+"""Authenticated Orchisky Voice remote MCP service."""
