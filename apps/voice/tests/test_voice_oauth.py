@@ -80,7 +80,7 @@ def test_http_discovery_mcp_boundary_and_scopes(auth):
         token,_=exchange(auth);headers['Authorization']='Bearer '+token['access_token']
         r=client.post('/voice/mcp',headers=headers,json=rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'test','version':'1'}}))
         assert r.status_code==200,r.text
-        tools=client.post('/voice/mcp',headers=headers,json=rpc('tools/list')).json()['result']['tools'];assert len(tools)==12
+        tools=client.post('/voice/mcp',headers=headers,json=rpc('tools/list')).json()['result']['tools'];assert len(tools)==20
         summary_tool=next(t for t in tools if t['name']=='voice_get_summary')
         assert summary_tool['annotations']['readOnlyHint'] is True
         assert 'evidence' in summary_tool['description'] and '待确认' in summary_tool['description']
@@ -129,7 +129,7 @@ def test_any_origin_oauth_and_authenticated_mcp(auth,origin):
         assert 'www-authenticate' in r.headers['access-control-expose-headers'].lower()
         headers['Authorization']='Bearer '+token
         r=client.post('/voice/mcp',headers=headers,json=request)
-        assert r.status_code==200 and len(r.json()['result']['tools'])==12
+        assert r.status_code==200 and len(r.json()['result']['tools'])==20
         request.update(method='tools/call',params={'name':'voice_update_hotwords','arguments':{'entries':[{'word':'金蝶','aliases':['金碟'],'weight':9}]}})
         r=client.post('/voice/mcp',headers=headers,json=request).json()['result']
         assert not r.get('isError') and '金碟' in json.dumps(r,ensure_ascii=False)

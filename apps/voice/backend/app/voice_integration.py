@@ -903,7 +903,7 @@ def run_job(job):
         stage='summary';update_job(job['id'],stage=stage,attempt=0)
     if stage=='summary':
         with m.db() as c:rec=m.can_access_recording(c,rid,user)
-        if rec['summary_status']!='done':asyncio.run(m.summarize_recording(rid,user))
+        if state('auto_summary',True) and rec['summary_status']!='done':asyncio.run(m.summarize_recording(rid,user))
         stage=CUSTOMER_STAGE if sid else 'done';update_job(job['id'],stage=stage,attempt=0)
     if sid and stage==CUSTOMER_STAGE:
         if state('auto_title',True) and state('auto_customer',True):run_customer_stage(get_source(sid),user,job.get('attempt') or 0)
@@ -1157,6 +1157,7 @@ def status(user):
       'auto_title':state('auto_title',True),'auto_customer':state('auto_customer',True),'writeback_enabled':state('writeback_enabled',True),
       'customer_pending':pending,
       'auto_emotion':state('auto_emotion',True),'auto_emotion_since':state('auto_emotion_since'),
+      'auto_summary':state('auto_summary',True),
       'notify_wecom':state('notify_wecom',True),'notify_configured':bool(notify_config()),'notify_since':state('notify_since'),
       'last_sync':state('last_sync') if mine else None,'worker':state('worker_heartbeat'),
       'pilot_passed':state('pilot_passed') if mine else None,'jobs':jobs,
@@ -1318,7 +1319,7 @@ def install(app):
     @app.patch('/api/integrations/dingtalk')
     def settings(payload:dict,user=Depends(m.current_user)):
         must_manage(user)
-        if set(payload)-{'sync_enabled','auto_title','auto_customer','writeback_enabled','auto_emotion','notify_wecom'}:raise HTTPException(400,'未知设置')
+        if set(payload)-{'sync_enabled','auto_title','auto_customer','writeback_enabled','auto_emotion','auto_summary','notify_wecom'}:raise HTTPException(400,'未知设置')
         if any(type(v) is not bool for v in payload.values()):raise HTTPException(400,'设置必须为布尔值')
         if payload.get('sync_enabled') and not state('pilot_passed'):raise HTTPException(409,'真实录音验证尚未通过')
         for k,v in payload.items():set_state(k,v)

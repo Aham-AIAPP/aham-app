@@ -3193,7 +3193,8 @@ def run_emotion_job(recording_id: str, user: dict[str, Any]) -> None:
 def process_recording_background(recording_id: str, user: dict[str, Any]) -> None:
     try:
         transcribe_recording(recording_id, user)
-        asyncio.run(summarize_recording(recording_id, user))
+        if voice_integration.state('auto_summary', True):
+            asyncio.run(summarize_recording(recording_id, user))
     except HTTPException:
         return
     except Exception as exc:
