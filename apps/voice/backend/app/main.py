@@ -775,7 +775,7 @@ def ensure_schema() -> None:
                     "active",
                     "local",
                     None,
-                    hash_password(initial_password()),
+                    hash_password(startup_initial_password()),
                     1,
                     0,
                     timestamp,
