@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Aham Voice 用户与热词种子导入（幂等）。
+Aham Voice 内部版种子导入（幂等）。
 
-把种子文件里的**用户名**与**热词库**导入本机 sqlite，用于换机或团队部署。
+把种子文件里的**真实用户名**与**热词库**导入本机 sqlite。
 
-真实种子含成员姓名与客户热词，**不入库**；结构模板见 scripts/internal_seed.example.json。
+种子含员工名与客户热词，**不入库**；结构模板见 scripts/internal_seed.example.json。
 查找顺序：--seed <路径> → $INTERNAL_SEED_PATH → $RECORDING_AI_HOME/internal_seed.json。
-- 不含任何密钥/密码：用户密码统一用 NEWVOICE_INITIAL_PASSWORD（必须设置，
-  未设置时脚本退出），must_change_password=1（首次登录强制改）；邮箱按 <username>@<域名> 合成，域名见下方插入用户处。
+- 不含任何密钥/密码：用户密码统一用 NEWVOICE_INITIAL_PASSWORD（必须设置，未设置时脚本退出），
+  must_change_password=1（首次登录强制改）；邮箱按 <username>@example.com 合成。
 - 幂等：用户按 username、热词按 (word, owner) 去重，已存在则跳过；可反复运行。
 
 用法：
@@ -47,7 +47,7 @@ def load_env_file(path: Path) -> None:
             line = line[len("export "):].lstrip()
         key, value = line.split("=", 1)
         key, value = key.strip(), value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         if key:
             os.environ.setdefault(key, value)
@@ -58,14 +58,13 @@ load_env_file(ROOT / ".env.local")
 load_env_file(ROOT / ".env")
 
 BASE = Path(os.environ.get("RECORDING_AI_HOME", Path.home() / ".cache" / "recording-ai"))
-# 导入用户的邮箱按 <username>@<域名> 合成，部署方在 .env 里设成自己的域名。
 EMAIL_DOMAIN = os.environ.get("VOICE_SEED_EMAIL_DOMAIN", "example.com")
 DB_PATH = BASE / "app-data" / "newvoice.sqlite3"
 DRY = "--dry-run" in sys.argv
 
 
 def seed_path() -> Path:
-    # 真实种子含成员姓名与客户热词，不入版本库；默认放数据目录，与 sqlite / 录音同处。
+    # 真实种子含员工名与客户热词，不入版本库；默认放数据目录，与 sqlite / 录音同处。
     if "--seed" in sys.argv:
         i = sys.argv.index("--seed") + 1
         if i >= len(sys.argv):
@@ -106,7 +105,7 @@ def main() -> int:
     if not src.exists():
         print(
             f"✗ 找不到种子文件：{src}\n"
-            "  真实种子（成员姓名 / 客户热词）不入版本库，请放到上述路径，或用 --seed <路径> 指定。\n"
+            "  真实种子（员工名 / 客户热词）不入版本库，请放到上述路径，或用 --seed <路径> 指定。\n"
             "  结构模板见 scripts/internal_seed.example.json。"
         )
         return 1

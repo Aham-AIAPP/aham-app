@@ -14,7 +14,7 @@
 
 | 缺什么 | 用途 | 没有会怎样 |
 |---|---|---|
-| `internal_seed.json` | 用户与热词种子：成员账号 + 客户热词库 | 系统能跑，但没有用户，需手工建账号；热词为空，转写专有名词准确率下降 |
+| `internal_seed.json` | 内部版种子：员工账号 + 客户热词库 | 系统能跑，但没有用户，需手工建账号；热词为空，转写专有名词准确率下降 |
 | 大模型 API Key | 会议纪要、情绪语义分析 | 转写正常，但生成不了纪要 |
 | 既有业务数据（可选） | 从旧机迁移录音 / 数据库 / 声纹 | 全新空库开始 |
 
@@ -141,9 +141,9 @@ sudo apt install -y nodejs
 ## 3. 目录规划
 
 ```bash
-sudo mkdir -p /opt/aham-app            # 源码：aham-app 仓库，Voice 在 apps/voice
+sudo mkdir -p /opt/aham-voice          # 源码
 sudo mkdir -p /srv/aham-voice-data     # 数据目录（RECORDING_AI_HOME）
-sudo chown -R "$USER:$USER" /opt/aham-app /srv/aham-voice-data
+sudo chown -R "$USER:$USER" /opt/aham-voice /srv/aham-voice-data
 ```
 
 数据目录最终会长成这样（**总计约 15G 起步，录音持续增长**）：
@@ -160,7 +160,7 @@ sudo chown -R "$USER:$USER" /opt/aham-app /srv/aham-voice-data
 ├── voiceprints/                  # 声纹样本
 ├── bin/{ffmpeg,ffprobe}          # 指向系统 ffmpeg 的软链
 ├── config.json                   # 大模型配置（网页端写入）
-└── internal_seed.json            # 用户与热词种子（人工放入，不在仓库里）
+└── internal_seed.json            # 内部版种子（人工放入，不在仓库里）
 ```
 
 > 存储放在 RAID1 上。1.92T 可用容量，按旧机 43 个录音占 2.6G 估算，够用很久。
@@ -170,12 +170,11 @@ sudo chown -R "$USER:$USER" /opt/aham-app /srv/aham-voice-data
 ## 4. 拉源码
 
 ```bash
-git clone https://github.com/Aham-AIAPP/aham-app.git /opt/aham-app
-ln -s /opt/aham-app/apps/voice /opt/aham-voice
+git clone https://github.com/Aham/aham-voice.git /opt/aham-voice
 cd /opt/aham-voice
 ```
 
-Aham Voice 在 aham-app 仓库的 `apps/voice` 目录。软链 `/opt/aham-voice` 指向这个目录，后文的路径不变。aham-app 是公开仓库，拉取不需要凭据。
+私有仓库，需要有权限的凭据（`gh auth login` 或 SSH key / PAT）。
 
 ---
 
@@ -307,8 +306,8 @@ RECORDING_AI_HOME=/srv/aham-voice-data
 # 让 ASR / 情绪模型走 GPU。不设则默认 cpu（macOS 本机部署的默认值）。
 NEWVOICE_ASR_DEVICE=cuda:0
 
-# 新建用户的初始密码，首次登录强制修改。必须设置，代码里没有默认值
-NEWVOICE_INITIAL_PASSWORD=ChangeMe-2026
+# 新建用户的初始密码，首次登录强制修改
+NEWVOICE_INITIAL_PASSWORD=aham888888
 ```
 
 `NEWVOICE_ASR_DEVICE` 是本次为 Linux 部署新增的开关，会同时作用于：
@@ -508,7 +507,7 @@ launchctl unload ~/Library/LaunchAgents/com.newvoice.backend.plist
 sudo systemctl stop aham-voice-backend aham-voice-frontend
 
 # 从旧机拷三样：数据库、录音、声纹
-OLD="<旧机用户名>@<旧机IP>:'~/Library/Application Support/AhamVoice'"
+OLD="lichengbao@<旧机IP>:'~/Library/Application Support/AhamVoice'"
 rsync -avP "$OLD/app-data/newvoice.sqlite3" /srv/aham-voice-data/app-data/
 rsync -avP "$OLD/app-data/recordings/"      /srv/aham-voice-data/app-data/recordings/
 rsync -avP "$OLD/voiceprints/"              /srv/aham-voice-data/voiceprints/
@@ -576,6 +575,6 @@ sqlite3 /srv/aham-voice-data/app-data/newvoice.sqlite3 \
 | `NEWVOICE_VOICEPRINT_THRESHOLD` | 0.66 | 声纹匹配阈值（0.45–0.95） |
 | `NEWVOICE_TMP_TTL_HOURS` | 24 | 临时文件保留时长 |
 | `NEWVOICE_EXPORT_TTL_DAYS` | 14 | 导出文件保留天数 |
-| `NEWVOICE_INITIAL_PASSWORD` | 无，必须设置 | 新建、导入和重置用户的初始密码；没有设置时这些操作失败，启动时给空密码账号和新建的 administrator 用随机密码 |
+| `NEWVOICE_INITIAL_PASSWORD` | `aham888888` | 新建用户初始密码 |
 
 完整清单可从源码提取：`grep -oE 'NEWVOICE_[A-Z_]+' backend/app/main.py | sort -u`

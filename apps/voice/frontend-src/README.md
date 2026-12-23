@@ -74,20 +74,9 @@ export default defineConfig([
 
 ## Aham UI 9.1 改造
 
-界面结构的基线为 aham-ui 9.1.0，提交 `464daa3bc1db4d77b8a9f132e48bc7dda3d4dbf3`。
-
-界面取值来自 aham-design 插件（Aham-AIAPP/aham-plugins 仓库的 `plugins/aham-design/tokens.json`，
-当前复制自本地提交 `9f60a228255e63820accfbc96fa5779f59374994`；该 GitHub 仓库尚未建立）。
-`src/styles/aham/tokens.json` 是 aham-design 生成的 `--wb-*` 变量视图的副本，每个取值带 `$source` 记录对应的 aham-design 键名，不要手改。
-更新取值的步骤：
-
-```sh
-AHAM_DESIGN_DIR=<aham-plugins 仓库>/plugins/aham-design node scripts/sync-aham-design-tokens.mjs
-node scripts/build-aham-tokens.mjs
-npm run check:tokens
-```
-
-字体只用 Windows 和 Mac 自带的字体（微软雅黑、苹方等），不再自托管 Inter，也不请求 Google Fonts。
+基线为 aham-ui 9.1.0，提交 `464daa3bc1db4d77b8a9f132e48bc7dda3d4dbf3`。
+`src/styles/aham/tokens.json` 保留上游原始取值，`scripts/build-aham-tokens.mjs` 生成 CSS。
+字体随应用自托管，许可在 `public/fonts/LICENSE.txt`。不再依赖 Google Fonts 请求。
 
 React 继续管理路由、表单、请求和弹窗状态。通过 token 适配层统一旧组件，
 不同时引入另一套会操作同一 DOM 的交互运行时。后端增加独立的纪要改写预览/确认接口和草稿表；MCP 同步增加纪要来源字段。
@@ -100,7 +89,6 @@ React 继续管理路由、表单、请求和弹窗状态。通过 token 适配�
 - 外框：220px 导航、收起与手机浮层；主题持久化；Ctrl/Cmd+B 导航，Ctrl/Cmd+K 搜索页面和当前页操作；? 查看快捷键（输入框内不触发）。
 - 上传、热词、声纹、集成和管理页面沿用现有表单与权限，更新公共字体、颜色和控件。
 - 修复说话人命名时 Enter 与 blur 重复提交；关闭自动处理时上传按钮显示“上传录音”。
-- UI 精修：列表显示列名与分组数量；正文、来源、修改入口统一对齐；长内容阅读时保留播放器与章节导航，当前播放位置标记对应发言；手机控件扩大点击区域，统一“说话人 / 所属成员”术语。见 [精修说明与界面](../docs/ui-9.1-refinement.md)。
 
 ### 本地运行和验证
 

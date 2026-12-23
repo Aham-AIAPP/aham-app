@@ -6,7 +6,7 @@ export function AuthShell() {
   return (
     <div className="auth-shell">
       <div className="auth-shell__brand">
-        <span className="brand-mark">A</span>
+        <span className="brand-mark">O</span>
         <span>
           Aham <em>Voice</em>
         </span>
