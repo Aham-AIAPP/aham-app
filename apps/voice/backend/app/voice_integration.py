@@ -785,6 +785,52 @@ def push_dingtalk_summary(source, user, speaker_replacements=()):
             'summary_chars': len(content), 'verified': True, 'speakers_replaced': replaced}
 
 
+def set_title_action(args, user):
+    """Manual title set via MCP: update local title, lock it against auto
+    retitle, and write the same title back to DingTalk with read-back check.
+    Explicit manual action, so it overrides the DingTalk title too."""
+    m=core()
+    rid=str(args.get('recording_id') or '').strip()
+    title=args.get('title')
+    if not rid:raise HTTPException(400,'recording_id 不能为空')
+    if not isinstance(title,str) or not 1<=len(title.strip())<=150:raise HTTPException(400,'标题长度应为 1–150 字')
+    title=title.strip()
+    sync=args.get('sync_dingtalk',True)
+    if type(sync) is not bool:raise HTTPException(400,'sync_dingtalk 必须为布尔值')
+    with m.db() as c:
+        c.execute('BEGIN IMMEDIATE');rec=m.can_access_recording(c,rid,user)
+        old=rec['title']
+        if title!=old:
+            c.execute('insert into voice_title_history values(?,?,?,?,?,?)',(str(uuid.uuid4()),rid,old,title,'manual',timestamp()))
+            c.execute('update recordings set title=?,updated_at=? where id=?',(title,m.now(),rid))
+            m.audit(c,user,'recording.rename','手动命名：'+title)
+        c.execute('update recording_sources set title_locked=1,generated_title=?,updated_at=? where recording_id=?',(title,timestamp(),rid))
+        src=c.execute('select * from recording_sources where recording_id=?',(rid,)).fetchone()
+    result={'recording_id':rid,'old_title':old,'title':title,'locked':True,'dingtalk':None}
+    if not src:
+        result['dingtalk']={'synced':False,'reason':'不是钉钉同步的录音'}
+        return result
+    if not sync:
+        result['dingtalk']={'synced':False,'reason':'调用方关闭了钉钉同步'}
+        return result
+    # DingTalk prefixes edited titles with the recording MM-DD date; send the
+    # theme without a leading date so the date is not duplicated.
+    theme=re.sub(r'^\d{4}-\d{2}-\d{2}[｜| ]+','',title)
+    theme=re.sub(r'^\d{2}-\d{2}[｜| ]+','',theme)
+    expected={theme,title}
+    if src['source_start']:
+        expected.add(datetime.fromtimestamp(src['source_start']/1000,ZoneInfo('Asia/Shanghai')).strftime('%m-%d')+' '+theme)
+    failure=None
+    try:dws('minutes','+update','--id',src['source_uuid'],'--title',theme,'--yes')
+    except (RuntimeError,subprocess.TimeoutExpired) as exc:failure=exc
+    actual=basic(src['source_uuid'])['title']
+    if actual not in expected:
+        raise HTTPException(502,'本地标题已改，但钉钉标题读回不一致：'+sanitize_error(failure or actual))
+    source_update(src['id'],remote_applied_title=actual)
+    with m.db() as c:m.audit(c,user,'dingtalk.rename','手动命名已读回核验钉钉标题：'+actual)
+    result['dingtalk']={'synced':True,'title':actual}
+    return result
+
 def set_context_action(args, user):
     """Write background context onto a recording and/or stage it for a
     not-yet-imported DingTalk note (pending_context, applied at import)."""
@@ -1340,7 +1386,7 @@ def install(app):
         if action=='update_hotwords':
             if 'voice:manage' not in p.get('scopes',[]):raise HTTPException(403,'更新热词需要 voice:manage 授权，请重新连接并授权管理权限')
             return update_hotwords(args,user)
-        if action in ('sync','retry','retitle','retranscribe','set_context','set_summary','push_summary','set_speaker_name','enroll_speaker'):
+        if action in ('sync','retry','retitle','set_title','retranscribe','set_context','set_summary','push_summary','set_speaker_name','enroll_speaker'):
             if 'voice:manage' not in p.get('scopes',[]):raise HTTPException(403,'需要管理授权')
             must_manage(user)
             if action=='sync':set_state('sync_requested',True);return {'status':'queued'}
@@ -1355,6 +1401,7 @@ def install(app):
                 job_id=enqueue(rid,user['id'],'transcribe_only',params={'preserve':preserve})
                 warning='重转写只换逐字稿，保留已有纪要和情绪分析' if preserve else '重转写会清空已有逐字稿、纪要和情绪分析；纪要要在重转写完成后再写'
                 return {'recording_id':rid,'job_id':job_id,'status':'queued','preserve':preserve,'warning':warning}
+            if action=='set_title':return set_title_action(args,user)
             if action=='set_context':return set_context_action(args,user)
             if action=='set_summary':return set_summary_action(args,user)
             if action=='push_summary':

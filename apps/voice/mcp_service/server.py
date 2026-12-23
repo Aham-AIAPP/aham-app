@@ -199,6 +199,11 @@ def create_app(auth,backend):
         return await call('retitle',{'recording_ids':recording_ids or []})
 
     @m.tool(annotations=manage)
+    async def voice_set_title(recording_id:str,title:str,sync_dingtalk:bool=True)->dict:
+        """手动给录音改标题并锁定（自动改名不再覆盖），默认同步回写钉钉听记并读回核验。需要 voice:manage。title 1–150 字，建议「日期 客户+会议主题」；sync_dingtalk=false 只改录音服务内标题。"""
+        return await call('set_title',{'recording_id':recording_id,'title':title,'sync_dingtalk':sync_dingtalk})
+
+    @m.tool(annotations=manage)
     async def voice_retry_job(job_id:str)->dict:
         """从失败阶段重试指定任务，可能继续改名回写。需要 voice:manage；不会跳过人工标题冲突保护。"""
         return await call('retry',{'job_id':job_id})
