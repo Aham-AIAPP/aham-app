@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Orchisky Voice 内部版种子导入（幂等）。
+Aham Voice 内部版种子导入（幂等）。
 
 把种子文件里的**真实用户名**与**热词库**导入本机 sqlite。
 
 种子含员工名与客户热词，**不入库**；结构模板见 scripts/internal_seed.example.json。
 查找顺序：--seed <路径> → $INTERNAL_SEED_PATH → $RECORDING_AI_HOME/internal_seed.json。
 - 不含任何密钥/密码：用户密码统一用 NEWVOICE_INITIAL_PASSWORD（必须设置，未设置时脚本退出），
-  must_change_password=1（首次登录强制改）；邮箱按 <username>@orchisky.cn 合成。
+  must_change_password=1（首次登录强制改）；邮箱按 <username>@example.com 合成。
 - 幂等：用户按 username、热词按 (word, owner) 去重，已存在则跳过；可反复运行。
 
 用法：
@@ -58,6 +58,7 @@ load_env_file(ROOT / ".env.local")
 load_env_file(ROOT / ".env")
 
 BASE = Path(os.environ.get("RECORDING_AI_HOME", Path.home() / ".cache" / "recording-ai"))
+EMAIL_DOMAIN = os.environ.get("VOICE_SEED_EMAIL_DOMAIN", "example.com")
 DB_PATH = BASE / "app-data" / "newvoice.sqlite3"
 DRY = "--dry-run" in sys.argv
 
@@ -132,7 +133,7 @@ def main() -> int:
                  password_hash,must_change_password,failed_login_count,last_active_at,last_login_at,created_at,updated_at)
                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                f"local-{username}", username, u["name"], f"{username}@orchisky.cn", None,
+                f"local-{username}", username, u["name"], f"{username}@{EMAIL_DOMAIN}", None,
                 u.get("dept") or "销售部", u["role"], u.get("team_id"),
                 json.dumps(u.get("managed_team_ids", []), ensure_ascii=False),
                 "active", "local", None,

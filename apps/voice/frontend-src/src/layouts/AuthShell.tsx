@@ -8,7 +8,7 @@ export function AuthShell() {
       <div className="auth-shell__brand">
         <span className="brand-mark">O</span>
         <span>
-          Orchisky <em>Voice</em>
+          Aham <em>Voice</em>
         </span>
       </div>
       <Outlet />

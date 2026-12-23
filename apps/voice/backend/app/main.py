@@ -3354,7 +3354,7 @@ def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 大模型（LLM）配置端点 —— 对齐 aham-voice 开源版。
 # 配置是全局单份(存 config.json),读取对登录用户开放;写入/测试限管理员
-# (orchisky 多用户语义,不同于 aham 单用户的全放行)。
+# (aham 多用户语义,不同于 aham 单用户的全放行)。
 # ---------------------------------------------------------------------------
 def _settings_view() -> dict[str, Any]:
     api_key, base, model = get_llm_config()

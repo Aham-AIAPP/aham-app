@@ -6,10 +6,10 @@ Deployment: 2026-10-21. This extension preserves the existing Voice SQLite data 
 
 - API: `com.newvoice.backend`, port 8000; existing Voice session authentication.
 - Frontend: `com.newvoice.frontend`, port 5173; `/app/integrations` manages sync and personal OAuth grants.
-- Durable worker: `com.orchisky.voice-worker`, `python -m backend.app.voice_worker` in the ASR environment. A filesystem lock ensures one worker; SQLite commits each stage. Scheduler scans every 600 seconds independently of ASR.
-- OAuth MCP: `com.orchisky.voice-mcp`, `python -m mcp_service.server` in an isolated venv using `mcp_service/requirements.txt`. Loopback port 8770.
-- Tunnel: `com.orchisky.voice-public-tunnel`, restricted reverse SSH from Tencent loopback 18769 to Mac loopback 8770.
-- nginx serves `https://ai.orchisky.cn/voice/mcp` and its OAuth discovery paths, without exposing the Voice API or file tree.
+- Durable worker: `com.aham.voice-worker`, `python -m backend.app.voice_worker` in the ASR environment. A filesystem lock ensures one worker; SQLite commits each stage. Scheduler scans every 600 seconds independently of ASR.
+- OAuth MCP: `com.aham.voice-mcp`, `python -m mcp_service.server` in an isolated venv using `mcp_service/requirements.txt`. Loopback port 8770.
+- Tunnel: `com.aham.voice-public-tunnel`, restricted reverse SSH from Tencent loopback 18769 to Mac loopback 8770.
+- nginx serves `https://ai.example.com/voice/mcp` and its OAuth discovery paths, without exposing the Voice API or file tree.
 
 ## Configuration and state
 
@@ -29,7 +29,7 @@ Disabling scheduled sync stops new scans, not existing queued work. Automatic na
 
 ## MCP connection
 
-URL: `https://ai.orchisky.cn/voice/mcp`
+URL: `https://ai.example.com/voice/mcp`
 Transport: Streamable HTTP. Authentication: OAuth 2.0 authorization code with PKCE S256. Dynamic registration is supported; no static client secret is needed. Required resource is the exact MCP URL. Default scope `voice:read`; optional `voice:manage` allows personal hotword updates for the authenticated user, and explicit sync/retry for the configured DingTalk owner only.
 
 ChatGPT: Plugins → plus → Add custom MCP server → name and URL → OAuth → review and create as a plugin → connect using the local Voice username/password. In a new chat, select the plugin with @.
@@ -37,13 +37,13 @@ ChatGPT: Plugins → plus → Add custom MCP server → name and URL → OAuth �
 Codex CLI (verified installed flags):
 
 ```sh
-codex mcp add orchisky-voice --url https://ai.orchisky.cn/voice/mcp --oauth-resource https://ai.orchisky.cn/voice/mcp --oauth-client-registration dcr
+codex mcp add aham-voice --url https://ai.example.com/voice/mcp --oauth-resource https://ai.example.com/voice/mcp --oauth-client-registration dcr
 ```
 
 Follow the login prompt. If sign-in did not start:
 
 ```sh
-codex mcp login orchisky-voice --oauth-client-registration dcr --scopes voice:read
+codex mcp login aham-voice --oauth-client-registration dcr --scopes voice:read
 ```
 
 For optional management tools, reauthorize with `--scopes voice:read,voice:manage`. Revoke individual grants on the local integration page. Access tokens last up to one hour; refresh credentials rotate and expire after 30 days. Refresh reuse revokes the grant.
@@ -85,7 +85,7 @@ In Claude custom connector setup, use the same URL, OAuth sign-in and **Register
 Example tool arguments:
 
 ```json
-{"entries":[{"word":"金蝶","aliases":["金碟"],"weight":9},{"word":"兰之天","kind":"客户简称","weight":10}]}
+{"entries":[{"word":"金蝶","aliases":["金碟"],"weight":9},{"word":"本公司","kind":"客户简称","weight":10}]}
 ```
 
 These changes feed subsequent local transcription jobs; they do not reprocess historical transcripts or update DingTalk ASR vocabulary. Existing ASR filtering still applies (normally 2–8 characters and no formal company-name suffixes); returned `asr_eligible_terms` shows qualifying candidates. Personal product/system terms remain disabled across service restarts when explicitly disabled.

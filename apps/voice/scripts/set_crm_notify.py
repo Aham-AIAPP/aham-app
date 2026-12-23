@@ -1,10 +1,10 @@
-"""录入企业微信通知用的兰之天 AI-CRM 设备凭证（隐藏输入，不回显、不打印），然后发一条测试通知。
+"""录入企业微信通知用的AI-CRM 设备凭证（隐藏输入，不回显、不打印），然后发一条测试通知。
 
 在终端里运行（任意目录都行）：
   "$HOME/Library/Application Support/AhamVoice/venvs/asr/bin/python" \
     "$HOME/Library/Application Support/AhamVoice/releases/20261123-wecom-notify/scripts/set_crm_notify.py"
 
-凭证在 https://ai.orchisky.cn/me 的「新增设备凭证」里领，设备名可填「录音服务」。
+凭证在 https://ai.example.com/me 的「新增设备凭证」里领，设备名可填「录音服务」。
 写入 AhamVoice/private/crm-notify.json（0600）。录音服务每次读取，不用重启。
 """
 import getpass
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault('RECORDING_AI_HOME', str(Path.home() / 'Library/Application Support/AhamVoice'))
 sys.path.insert(0, str(ROOT))
 
-DEFAULT_URL = 'https://ai.orchisky.cn/api/notify/me'
+DEFAULT_URL = os.environ.get('CRM_NOTIFY_URL', 'https://example.com/api/notify/me')
 
 
 def main():

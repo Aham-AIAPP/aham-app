@@ -1,4 +1,4 @@
-# Orchisky Voice
+# Aham Voice
 
 > **内部版** · 销售 / 项目会议录音处理：本地转写 → DeepSeek 纪要与情绪分析
 > Python FastAPI · FunASR · 说话人分离 · 前端 React 19 + Vite + Tailwind v4（Aham 设计系统）
@@ -37,7 +37,7 @@ python3 scripts/seed_internal.py --dry-run   # 预览
 python3 scripts/seed_internal.py             # 导入
 ```
 
-导入的用户密码统一为 `NEWVOICE_INITIAL_PASSWORD`（默认 `orchisky888888`），**首次登录强制改**；邮箱按 `<username>@orchisky.cn` 合成。
+导入的用户密码统一为 `NEWVOICE_INITIAL_PASSWORD`（默认 `aham888888`），**首次登录强制改**；邮箱按 `<username>@example.com` 合成。
 
 ## 部署要点
 

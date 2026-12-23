@@ -198,7 +198,7 @@ def derive_short_names(name: str) -> list[str]:
         for n in (3, 2, 4):
             if len(base) > n:
                 push(base[:n])
-    # 中间形态（剥完地区+组织形式，如「维嘉投资」「新斯达传动科技」）也保留一个
+    # 中间形态（剥完地区+组织形式，如「示例投资」「新斯达传动科技」）也保留一个
     push(base)
     return out
 
@@ -245,7 +245,7 @@ def derive_short_names_llm(names: list[str], *, max_batch: int = 100) -> dict[st
                         "role": "system",
                         "content": (
                             "你是中文企业名称分析助手。给定公司全称，输出人们在口语里通常的简称（字号/俗称）。"
-                            "只要能在口语里替代全称的简短叫法，优先 2-4 字；去掉地区、行业、组织形式（有限公司/集团等）。"
+                            "只要能在口语里替代全称的简短叫法，优先 2-4 字；去掉地区、行业、组织形式（公司/集团等）。"
                             "只输出 JSON 对象，不要解释、不要 markdown 代码块。某个公司没有合适简称就给空数组。"
                         ),
                     },
@@ -643,7 +643,7 @@ def build_rule_terms(corpus: dict[str, Any]) -> list[dict[str, Any]]:
 
     def add_company(name: Any, kind: str, *, extra_aliases: list[str] | None = None) -> None:
         """Add a company/customer name AND its derived spoken short forms, so the
-        ASR can match "维嘉" not just "维嘉投资有限公司"."""
+        ASR can match "示例" not just "示例投资有限公司"."""
         if name is None:
             return
         text = str(name).strip()
