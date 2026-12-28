@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 公开检查核对图片：每张图片要有人看过并登记在 `scripts/reviewed_images.json`，没登记或登记后改过的不通过。
+
+### 修复
+
+- Aham Voice 界面说明里的 4 张截图用现在的界面重新截取，去掉旧的产品名称。
+- README 里 aham-design 的版本号改为当前版本。
+
 ## [1.1.0] - 2026-11-01
 
 aham-app 1.1.0。Aham Voice 和 Aham Survey 两个应用连同提交历史并入本仓库，Survey 的技能成为 aham-app 插件的第二个技能。aham-design 移到独立仓库，插件标识和版本不变。
