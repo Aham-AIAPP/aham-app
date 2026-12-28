@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import ReactMarkdown from 'react-markdown';
@@ -36,6 +36,8 @@ function RecordingContent({ recordingId }: { recordingId: string }) {
   const [previewKey, setPreviewKey] = useState<ArtifactKey | null>(null);
   const [confirmReprocess, setConfirmReprocess] = useState(false);
   const [requestedSnapshot, setRequestedSnapshot] = useState<string | null>(null);
+  // 滚动容器在外框里，跨页面保留位置；打开详情要从标题看起
+  useLayoutEffect(() => { document.getElementById('main')?.scrollTo(0, 0); }, []);
 
   const detail = useQuery({
     queryKey: ['recording', recordingId],
@@ -58,7 +60,8 @@ function RecordingContent({ recordingId }: { recordingId: string }) {
   const emotionMut = useMutation({ mutationFn: () => generateEmotion(recordingId), onSuccess: invalidate });
 
   if (detail.isLoading) return <div className="record-loading"><PageLoading /></div>;
-  if (detail.isError) return <div className="record-loading"><Diag code="REC_E_DETAIL">{readApiError(detail.error)}</Diag><Button onClick={() => detail.refetch()}>重试</Button><Link to={backTo}>返回录音库</Link></div>;
+  // 自动刷新失败时留住已加载的内容，否则正在写的修改要求会丢
+  if (detail.isError && !detail.data) return <div className="record-loading"><Diag code="REC_E_DETAIL">{readApiError(detail.error)}</Diag><Button onClick={() => detail.refetch()}>重试</Button><Link to={backTo}>返回录音库</Link></div>;
   if (!detail.data) return <EmptyState description="没有这条录音。" />;
 
   const { recording: rec, segments, tasks, hotword_package: pkg, emotion_analysis: emotion } = detail.data;
@@ -113,6 +116,7 @@ function RecordingContent({ recordingId }: { recordingId: string }) {
       <div className="record-subtitle"><Status tone={summaryMissing ? 'rust' : status.tone}>{summaryMissing ? '纪要正文缺失' : status.label}</Status><span className="tnum">{rec.duration_label}</span><span>{segments.length} 段发言 · {uniqueSpeakers} 位说话人</span></div>
       <div className="record-next" role="status">{description}{processing && currentTask && <progress value={currentTask.progress} max={100} aria-label="当前处理进度" />}</div>
       {!processing && !waiting && recordingState(rec) === 'failed' && failure?.error && <p className="record-error">{failure.error}</p>}
+      {detail.isError && <Diag code="REC_E_DETAIL">刷新失败，显示的是上次结果。{readApiError(detail.error)}<Button onClick={() => detail.refetch()}>重试</Button></Diag>}
       {action.isError && <Diag code="REC_E_ACTION">{readApiError(action.error)}</Diag>}
     </div>
     <div className="record-layout">

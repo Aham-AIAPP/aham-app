@@ -2,6 +2,8 @@
 
 参考事实源：Aham-AIAPP/aham-ui 10.1.0，main 78bba0c；主按钮按 10.1.1（main 9afc302）改回主色蓝。Swift 原子组件统一引用 DesignTokens.swift。
 
+与 aham-design 现行取值的差异在仓库根运行 `python scripts/compare_survey_tokens.py` 查看。
+
 ## 保留的页面结构
 
 答题页保持原三栏：左目录、中间当前题与相邻题预览、右智能提示。答案与顾问记录并排；清除、忽略、转移按钮仍在原位置。既有首页、项目详情与侧栏框架不调整。仅在右栏增加折叠的来源证据/原始转写。

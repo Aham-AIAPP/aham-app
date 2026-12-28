@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### 修复
+
+- Aham Voice 录音库搜索框连续输入会丢字，拼音输入会被打断；改为拼音上屏后再检索。
+- Aham Voice 从录音详情返回后，列表的滚动位置和所在行丢失；详情可能不从页首开始。
+- Aham Voice 自动刷新失败时，已加载的录音列表和详情被整页错误替换，正在写的纪要修改要求丢失；改为保留内容并提供重试。
+- Aham Voice 录音库首次加载失败时显示「0 条录音」。
+- Aham Survey 数字题把 nan、inf 和超出范围的数当成有效答案。
+
+### 新增
+
+- Aham Voice 新增录音库到详情的浏览器用例：长标题、加载、无结果、返回定位和失败重试。
+- `scripts/compare_survey_tokens.py`：对照 Aham Survey 的 `DesignTokens.swift` 与 aham-design 的 `tokens.json`，列出相同、有意不同、未解释的差异和无对应项；Swift 新增取值没有登记时报错。
+
 ## [1.1.0] - 2026-11-01
 
 aham-app 1.1.0。Aham Voice 和 Aham Survey 两个应用连同提交历史并入本仓库，Survey 的技能成为 aham-app 插件的第二个技能。aham-design 移到独立仓库，插件标识和版本不变。
