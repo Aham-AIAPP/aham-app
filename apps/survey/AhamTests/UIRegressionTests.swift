@@ -108,6 +108,23 @@ final class UIRegressionTests: XCTestCase {
         XCTAssertNil(store.answerTextDrafts[answer.id])
     }
 
+    func testLongChineseInputIsKeptWholeAcrossFailureAndRetry() throws {
+        let f = try WriteIntegrityTests.Fixture()
+        _ = try f.commit(f.rows())
+        let answer = try f.answer(), store = AppStore()
+        let text = String(repeating: "到货后先核对送货单，再按抽检比例检验；\n不合格品单独存放。", count: 200)
+        XCTAssertTrue(store.saveAnswerText(text, at: \Answer.otherText, answer: answer, project: f.project, service: f.survey))
+        XCTAssertEqual(answer.otherText, text)
+        XCTAssertEqual(answer.textValue, text)
+
+        try f.projects.update(f.project, fields: ["status": "archived"])
+        XCTAssertFalse(store.saveAnswerText(text, at: \Answer.noteText, answer: answer, project: f.project, service: f.survey))
+        XCTAssertEqual(store.answerTextDrafts[answer.id]?.fields[\Answer.noteText], text)
+        try f.projects.update(f.project, fields: ["status": "inProgress"])
+        XCTAssertTrue(store.retryAnswerText(answer: answer, project: f.project, service: f.survey))
+        XCTAssertEqual(answer.noteText, text)
+    }
+
     private func contrast(_ foreground: Color, _ background: Color) -> Double {
         func luminance(_ color: Color) -> Double {
             let c = NSColor(color).usingColorSpace(.sRGB)!

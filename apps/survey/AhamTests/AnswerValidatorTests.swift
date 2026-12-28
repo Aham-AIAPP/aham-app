@@ -41,6 +41,11 @@ final class AnswerValidatorTests: XCTestCase {
         answer.textValue = "一百"
         XCTAssertEqual(AnswerValidator.evaluate(answer, for: question).code, "ANSWER_NUMBER_INVALID")
 
+        for text in ["nan", "inf", "-Infinity", "1e999"] {
+            answer.textValue = text
+            XCTAssertEqual(AnswerValidator.evaluate(answer, for: question).code, "ANSWER_NUMBER_INVALID", text)
+        }
+
         answer.textValue = "1,024.5"
         XCTAssertTrue(AnswerValidator.evaluate(answer, for: question).isValid)
     }

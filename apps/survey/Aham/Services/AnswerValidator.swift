@@ -49,9 +49,11 @@ enum AnswerValidator {
                 return .invalid("ANSWER_NUMBER_REQUIRED", "数字题需要填写数值")
             }
             let normalized = trimmedText.replacingOccurrences(of: ",", with: "")
-            return Double(normalized) == nil
-                ? .invalid("ANSWER_NUMBER_INVALID", "数字题答案无法解析为数值")
-                : .valid
+            // Double 能解析 "nan"、"inf"，超出范围时得到无穷大，都不是有效答案。
+            guard let value = Double(normalized), value.isFinite else {
+                return .invalid("ANSWER_NUMBER_INVALID", "数字题答案无法解析为数值")
+            }
+            return .valid
 
         case .singleChoice:
             guard selectedOptions.count == 1, let selected = selectedOptions.first else {
