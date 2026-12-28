@@ -8,7 +8,7 @@ Aham 系列的应用仓库：Claude Code 插件市场 aham-plugins、aham-app �
 
 | 插件 | 版本 | 内容 |
 |---|---|---|
-| [aham-design](https://github.com/Aham-AIAPP/aham-design) | 1.0.1 | Aham 设计规范：通用规范和排版引擎，取值文件 `tokens.json`，文档、表格、PPT、网页、应用界面五类规范，界面样式库，Word 引擎和 PPT 引擎 |
+| [aham-design](https://github.com/Aham-AIAPP/aham-design) | 1.3.0 | Aham 设计规范：通用规范和排版引擎，取值文件 `tokens.json`，文档、表格、PPT、网页、应用界面五类规范，界面样式库，Word 引擎和 PPT 引擎 |
 | [aham-app](plugins/aham-app/) | 1.1.0 | Aham 应用技能：PPT 方案流程 `aham-ppt-proposal`，现场调研技能 `aham-survey`。依赖 aham-design |
 
 aham-design 与具体业务无关，只放规范、取值和引擎。aham-app 的技能决定写什么、按什么顺序写，画页面和排版调用 aham-design。

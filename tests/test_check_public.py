@@ -54,6 +54,23 @@ class CheckPublicTests(unittest.TestCase):
                 files = dict(check_public.tracked_files(staged=False))
         self.assertEqual(files.get("部署说明.md"), "中文文件名里的内容\n")
 
+    def test_images_need_a_review(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(check_public, "ROOT", Path(tmp)):
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            (Path(tmp) / "scripts").mkdir()
+            image = Path(tmp) / "截图.png"
+            image.write_bytes(b"first")
+            subprocess.run(["git", "-C", tmp, "add", "."], check=True)
+            self.assertIn("没有登记", check_public.check_images(staged=False)[0][0])
+            self.assertIn("没有登记", check_public.check_images(staged=True)[0][0])
+            check_public.review_images(["截图.png"])
+            self.assertEqual(check_public.check_images(staged=False), ([], 1))
+            image.write_bytes(b"second")
+            self.assertIn("改过", check_public.check_images(staged=False)[0][0])
+
+    def test_repository_images_are_reviewed(self):
+        self.assertEqual(check_public.check_images(staged=False)[0], [])
+
     def test_repository_passes_built_in_checks(self):
         files = check_public.tracked_files(staged=False)
         self.assertEqual(check_public.scan(files, []), [])

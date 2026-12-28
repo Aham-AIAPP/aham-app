@@ -1,0 +1,22 @@
+{
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_128x128.png": "182ee46c769968ad2c0d383ac77be7bff985409c339cec54a7f5c12ae63cfc94",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png": "e62441653c5b0d45b7563ca5a99ca4a3acdf59e8fee9779717d3f91f39b3f22d",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_16x16.png": "2d00fd59b52b5dc295ad5c9c6348881212e9427a62eeb19251611559f4178d6f",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_16x16@2x.png": "076ede345a0c1e8114cbeccae05e636767abe9cac9626eaf962e5fe5adc66fa1",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_256x256.png": "e62441653c5b0d45b7563ca5a99ca4a3acdf59e8fee9779717d3f91f39b3f22d",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_256x256@2x.png": "23b4042d013c2f52fbf40791cfedfe720f13ae432aa55b28375b6047a89cedfd",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_32x32.png": "076ede345a0c1e8114cbeccae05e636767abe9cac9626eaf962e5fe5adc66fa1",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_32x32@2x.png": "a13cc6b97ca3e2c5a896e96e55faac3a2db1ec0810e570ac0088ce04b33bc124",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_512x512.png": "23b4042d013c2f52fbf40791cfedfe720f13ae432aa55b28375b6047a89cedfd",
+  "apps/survey/Aham/Assets.xcassets/AppIcon.appiconset/icon_512x512@2x.png": "03cc6fe315e274594a07adac3caa81dfb1de5306e6c0f1f7a99011492a67f1ba",
+  "apps/survey/assets/shots/survey-dark.png": "ea124dd70ef9239e26de459929af3f670a61be47ec459e0eb043ebd121bb7af6",
+  "apps/survey/assets/shots/survey-light.png": "867fe0bc42ada1b331697f579824b1081a315d3b1d0ccde1f667b5e0451b3509",
+  "apps/survey/assets/social-preview.png": "9f1026c5d01ea5c4532877d76b5254beeb4d6562b877dffa79fdc36cbb54a6cd",
+  "apps/survey/assets/wechat-qr.png": "2f8d075cfe4b885b7f25138b32cb03c0a2103ff9231948b772ad67f7bd2c865c",
+  "apps/survey/docs/banner.png": "9f1026c5d01ea5c4532877d76b5254beeb4d6562b877dffa79fdc36cbb54a6cd",
+  "apps/voice/docs/ui-refinement/detail-dark.png": "947b7e1adc7a863f475e472a5ac0fb55dd9ee45f140f482241fcd5b6b572e454",
+  "apps/voice/docs/ui-refinement/detail-desktop.png": "631360b9edd0a7b921947d53b3e57c0e598b6c619e1b544f7680d6aec81e263b",
+  "apps/voice/docs/ui-refinement/detail-mobile.png": "aae4e91d5a8ac0a4f45d3f0e8bab735b910397bef3209803da34682c42041bde",
+  "apps/voice/docs/ui-refinement/list-desktop.png": "9e97314546d916cf7e398565021bbf17c9d825e3eaa5bb104c01e4198c71fdec",
+  "apps/voice/frontend-src/src/assets/hero.png": "881ffbcaafc212e49addad08846a5b82761355fa20624253af3477ba33262c5c"
+}
